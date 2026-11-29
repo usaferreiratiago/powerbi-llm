@@ -1,10 +1,12 @@
+// prisma.config.ts
 import 'dotenv/config';
-import { defineConfig } from 'prisma/config';
+import { defineConfig, env } from 'prisma/config';
 
-// Migrations use the DIRECT (non-pooled) Neon URL. Falls back to '' so that
-// `prisma generate` works in CI/Docker where no DB is reachable.
-const adapter = new PrismaBetterSqlite3({
-  url: process.env.DATABASE_URL!,   // ex.: "file:./prisma/test.db"
-})
-
-const prisma = new PrismaClient({ adapter })
+// Only used by the Prisma CLI (migrate, db push, studio).
+// The runtime PrismaClient adapter is configured separately in src/prisma/prisma.service.ts
+export default defineConfig({
+  schema: 'prisma/schema.prisma',
+  datasource: {
+    url: env('DATABASE_URL'),
+  },
+});
