@@ -1,6 +1,7 @@
 // test/utils/app.ts
 import { Test } from '@nestjs/testing';
 import { INestApplication, ValidationPipe, VersioningType } from '@nestjs/common';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/prisma/prisma.service';
 
@@ -12,7 +13,13 @@ export interface TestContext {
 export async function createTestApp(): Promise<TestContext> {
   const moduleRef = await Test.createTestingModule({
     imports: [AppModule],
-  }).compile();
+  })
+    // Disable rate limiting in tests. The throttler counters are stored per
+    // app instance, and specs share the same app, so a suite that registers
+    // users several times exceeds the 5 req/min limit and gets 429s.
+    .overrideGuard(ThrottlerGuard)
+    .useValue({ canActivate: () => true })
+    .compile();
 
   const app = moduleRef.createNestApplication();
 
