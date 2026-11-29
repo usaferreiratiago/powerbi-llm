@@ -1,5 +1,5 @@
 // test/health.e2e-spec.ts
-import * as request from 'supertest';
+import request from 'supertest';
 import { TestContext, createTestApp, closeTestApp } from './utils/app';
 
 describe('Health (e2e)', () => {

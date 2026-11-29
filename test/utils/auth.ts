@@ -1,6 +1,6 @@
 // test/utils/auth.ts
 import { INestApplication } from '@nestjs/common';
-import * as request from 'supertest';
+import request from 'supertest';
 
 export interface RegisteredUser {
   accessToken: string;

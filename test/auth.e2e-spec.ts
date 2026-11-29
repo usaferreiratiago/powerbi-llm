@@ -1,5 +1,5 @@
 // test/auth.e2e-spec.ts
-import * as request from 'supertest';
+import request from 'supertest';
 import { TestContext, createTestApp, closeTestApp } from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser } from './utils/auth';
