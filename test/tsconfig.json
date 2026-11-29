@@ -3,7 +3,6 @@
   "compilerOptions": {
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "isolatedModules": true,
     "esModuleInterop": true,
     "types": ["node", "jest"]
   }
