@@ -31,12 +31,10 @@ describe('Auth (e2e)', () => {
         })
         .expect(201);
 
+      // The API returns the token and the new organization id.
+      // The user profile lives behind /auth/me.
       expect(res.body.accessToken).toEqual(expect.any(String));
       expect(res.body.organizationId).toEqual(expect.any(String));
-      expect(res.body.user).toMatchObject({
-        email: 'alice@test.com',
-        name: 'Alice',
-      });
 
       // User + org + membership persisted
       const [users, orgs, memberships] = await Promise.all([
@@ -47,11 +45,21 @@ describe('Auth (e2e)', () => {
       expect(users).toBe(1);
       expect(orgs).toBe(1);
       expect(memberships).toBe(1);
+
+      // The returned token authenticates on /auth/me
+      const meRes = await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${res.body.accessToken}`)
+        .expect(200);
+      expect(meRes.body).toMatchObject({
+        email: 'alice@test.com',
+        name: 'Alice',
+      });
     });
 
     it('rejects duplicate email with 409', async () => {
       const body = {
-        name: 'A',
+        name: 'Duplicate User',
         email: 'dup@test.com',
         password: 'Test1234!@#$',
         organizationName: 'Dup Org',
@@ -71,10 +79,10 @@ describe('Auth (e2e)', () => {
       await request(ctx.app.getHttpServer())
         .post('/api/v1/auth/register')
         .send({
-          name: 'A',
+          name: 'Short Password',
           email: 'short@test.com',
           password: 'short',
-          organizationName: 'X',
+          organizationName: 'Test Org',
         })
         .expect(400);
     });
