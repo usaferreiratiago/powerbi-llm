@@ -7,3 +7,5 @@ src/generated
 *.log
 coverage
 .DS_Store
+prisma/test-e2e.db
+prisma/test-e2e.db-journal
