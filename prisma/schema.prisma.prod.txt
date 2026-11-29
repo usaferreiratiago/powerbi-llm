@@ -1,0 +1,150 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  EDITOR
+  VIEWER
+}
+
+enum SourceType {
+  POWER_BI
+  BIGQUERY
+  OTHER
+}
+
+enum ModelStatus {
+  DRAFT
+  ENRICHED
+  APPROVED
+  ARCHIVED
+}
+
+// ---------- Tenancy & identity ----------
+
+model Organization {
+  id        String   @id @default(uuid(7))
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships    Membership[]
+  semanticModels SemanticModel[]
+  measures       Measure[]
+  glossaryTerms  GlossaryTerm[]
+  auditLogs      AuditLog[]
+
+  @@map("organizations")
+}
+
+model User {
+  id           String   @id @default(uuid(7))
+  email        String   @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships Membership[]
+  auditLogs   AuditLog[]
+
+  @@map("users")
+}
+
+model Membership {
+  id             String   @id @default(uuid(7))
+  userId         String
+  organizationId String
+  role           Role     @default(VIEWER)
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+  @@map("memberships")
+}
+
+// ---------- Semantic governance ----------
+
+model SemanticModel {
+  id             String      @id @default(uuid(7))
+  organizationId String
+  name           String
+  description    String?
+  sourceType     SourceType  @default(POWER_BI)
+  status         ModelStatus @default(DRAFT)
+  version        Int         @default(1)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  measures     Measure[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, status])
+  @@map("semantic_models")
+}
+
+model Measure {
+  id                 String   @id @default(uuid(7))
+  organizationId     String
+  semanticModelId    String
+  name               String
+  expression         String // DAX / SQL expression
+  description        String?
+  businessDefinition String?
+  synonyms           String[]
+  approved           Boolean  @default(false)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  organization  Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  semanticModel SemanticModel @relation(fields: [semanticModelId], references: [id], onDelete: Cascade)
+
+  @@unique([semanticModelId, name])
+  @@index([organizationId])
+  @@map("measures")
+}
+
+model GlossaryTerm {
+  id             String   @id @default(uuid(7))
+  organizationId String
+  term           String
+  definition     String
+  synonyms       String[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, term])
+  @@map("glossary_terms")
+}
+
+model AuditLog {
+  id             String   @id @default(uuid(7))
+  organizationId String
+  actorId        String?
+  action         String
+  entity         String
+  entityId       String?
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@map("audit_logs")
+}

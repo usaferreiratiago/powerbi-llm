@@ -5,7 +5,8 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
+  url      = env("DATABASE_URL")   // no .env.test: "file:./test.db"
 }
 
 enum Role {
@@ -27,8 +28,6 @@ enum ModelStatus {
   APPROVED
   ARCHIVED
 }
-
-// ---------- Tenancy & identity ----------
 
 model Organization {
   id        String   @id @default(uuid(7))
@@ -75,8 +74,6 @@ model Membership {
   @@map("memberships")
 }
 
-// ---------- Semantic governance ----------
-
 model SemanticModel {
   id             String      @id @default(uuid(7))
   organizationId String
@@ -101,10 +98,10 @@ model Measure {
   organizationId     String
   semanticModelId    String
   name               String
-  expression         String // DAX / SQL expression
+  expression         String
   description        String?
   businessDefinition String?
-  synonyms           String[]
+  synonyms           Json     @default("[]")   // 👈 era String[]
   approved           Boolean  @default(false)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
@@ -122,7 +119,7 @@ model GlossaryTerm {
   organizationId String
   term           String
   definition     String
-  synonyms       String[]
+  synonyms       Json     @default("[]")   // 👈 era String[]
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
