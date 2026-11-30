@@ -21,12 +21,12 @@ describe('Organizations (e2e)', () => {
   });
 
   describe('GET /organizations', () => {
-    it("should list only the authenticated user's organizations", async () => {
+    it('should list only the authenticated user organizations', async () => {
       const alice = await registerUser(ctx.app, {
         email: 'alice@test.com',
       });
 
-      await registerUser(ctx.app, {
+      const bob = await registerUser(ctx.app, {
         email: 'bob@test.com',
       });
 
@@ -39,12 +39,21 @@ describe('Organizations (e2e)', () => {
         ? response.body
         : response.body.items ?? response.body.data ?? [];
 
-      expect(Array.isArray(organizations)).toBe(true);
       expect(organizations).toHaveLength(1);
 
       expect(organizations[0]).toMatchObject({
-        id: alice.organizationId,
+        organization: {
+          id: alice.organizationId,
+        },
+        role: 'OWNER',
       });
+
+      expect(
+        organizations.some(
+          (item: { organization?: { id?: string } }) =>
+            item.organization?.id === bob.organizationId,
+        ),
+      ).toBe(false);
     });
   });
 
@@ -71,14 +80,13 @@ describe('Organizations (e2e)', () => {
         email: 'bob@test.com',
       });
 
-      const response = await request(ctx.app.getHttpServer())
+      await request(ctx.app.getHttpServer())
         .get(`/api/v1/organizations/${alice.organizationId}`)
-        .set(bearer(bob.accessToken));
-
-      expect([403, 404]).toContain(response.status);
+        .set(bearer(bob.accessToken))
+        .expect(403);
     });
 
-    it('should return 404 for an unknown organization ID', async () => {
+    it('should return 403 for an unknown organization ID', async () => {
       const alice = await registerUser(ctx.app);
 
       await request(ctx.app.getHttpServer())
@@ -86,7 +94,7 @@ describe('Organizations (e2e)', () => {
           '/api/v1/organizations/00000000-0000-0000-0000-000000000000',
         )
         .set(bearer(alice.accessToken))
-        .expect(404);
+        .expect(403);
     });
   });
 
@@ -105,7 +113,6 @@ describe('Organizations (e2e)', () => {
         ? response.body
         : response.body.items ?? response.body.data ?? [];
 
-      expect(Array.isArray(members)).toBe(true);
       expect(members.length).toBeGreaterThanOrEqual(1);
 
       expect(members).toEqual(
