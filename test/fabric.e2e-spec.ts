@@ -1,9 +1,18 @@
 import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals'
+import {
   BadGatewayException,
   ExecutionContext,
   HttpException,
   INestApplication,
-  ServiceUnavailableException,
   ValidationPipe,
   VersioningType,
 } from '@nestjs/common'
@@ -21,12 +30,11 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
   let app: INestApplication
   let originalFetch: typeof global.fetch
   let fetchMock: jest.Mock
+  let auditRecordMock: jest.Mock
+  let semanticModelCountMock: jest.Mock
 
   const orgId = '01a22c59-0b0a-7139-9a14-3603e1deac61'
   const actorId = 'user-123e4567-e89b-12d3-a456-426614174000'
-
-  const auditRecordMock = jest.fn().mockResolvedValue(undefined)
-  const semanticModelCountMock = jest.fn().mockResolvedValue(3)
 
   beforeAll(() => {
     originalFetch = global.fetch
@@ -38,6 +46,9 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks()
+
+    auditRecordMock = jest.fn(async () => undefined)
+    semanticModelCountMock = jest.fn(async () => 3)
 
     process.env.FABRIC_POWERBI_MCP_URL =
       'https://api.fabric.microsoft.com/v1/mcp/powerbi'
@@ -128,7 +139,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/tools/list', () => {
     it('forwards tools/list JSON-RPC request with default bearer token and records audit log', async () => {
-      fetchMock.mockResolvedValue({
+      fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
         text: async () =>
@@ -142,7 +153,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
               ],
             },
           }),
-      })
+      }))
 
       const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/list`)
@@ -179,7 +190,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/tools/call', () => {
     it('executes a named MCP tool using request accessToken override when supplied', async () => {
-      fetchMock.mockResolvedValue({
+      fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
         text: async () =>
@@ -190,7 +201,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
               content: [{ type: 'text', text: '{"rows":[{"Sales":12500}]}' }],
             },
           }),
-      })
+      }))
 
       const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/call`)
@@ -232,7 +243,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/rpc', () => {
     it('sends a custom JSON-RPC 2.0 payload and returns the MCP response', async () => {
-      fetchMock.mockResolvedValue({
+      fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
         text: async () =>
@@ -241,7 +252,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
             id: 'req_3',
             result: { capabilities: { tools: {} } },
           }),
-      })
+      }))
 
       const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
@@ -265,7 +276,6 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       const controller = app.get(FabricController)
       expect(controller).toBeDefined()
 
-      // Recreate app without token env vars so FabricService resolves missing token
       await app.close()
 
       const moduleRefNoToken = await Test.createTestingModule({
@@ -302,22 +312,26 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       const res = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
-        .expect(ServiceUnavailableException.prototype instanceof HttpException ? 503 : 503)
+        .expect(
+          ServiceUnavailableException.prototype instanceof HttpException ? 503 : 503,
+        )
 
       expect(res.body.message).toMatch(/access token/i)
     })
 
     it('returns 502 when Fabric Power BI MCP responds with a non-OK HTTP status', async () => {
-      fetchMock.mockResolvedValue({
+      fetchMock.mockImplementation(async () => ({
         ok: false,
         status: 403,
         text: async () => JSON.stringify({ error: 'Insufficient privileges' }),
-      })
+      }))
 
       const res = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
-        .expect(BadGatewayException.prototype instanceof HttpException ? 502 : 502)
+        .expect(
+          BadGatewayException.prototype instanceof HttpException ? 502 : 502,
+        )
 
       expect(res.body.status).toBe(403)
     })
