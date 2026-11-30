@@ -1,79 +1,120 @@
-// test/organizations.e2e-spec.ts
+
 import request from 'supertest';
-import { TestContext, createTestApp, closeTestApp } from './utils/app';
+import {
+  TestContext,
+  createTestApp,
+  closeTestApp,
+} from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser, bearer } from './utils/auth';
 
 describe('Organizations (e2e)', () => {
   let ctx: TestContext;
 
-  beforeAll(async () => {
-    ctx = await createTestApp();
-  });
-
   beforeEach(async () => {
+    ctx = await createTestApp();
     await cleanDb(ctx.prisma);
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await closeTestApp(ctx);
   });
 
-  it('GET /organizations lists only the caller\'s organizations', async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('GET /organizations', () => {
+    it("should list only the authenticated user's organizations", async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
 
-    const res = await request(ctx.app.getHttpServer())
-      .get('/api/v1/organizations')
-      .set(bearer(alice.accessToken))
-      .expect(200);
+      await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
 
-    const items = Array.isArray(res.body) ? res.body : res.body.items;
-    expect(items).toHaveLength(1);
-    expect(items[0].id).toBe(alice.organizationId);
+      const response = await request(ctx.app.getHttpServer())
+        .get('/api/v1/organizations')
+        .set(bearer(alice.accessToken))
+        .expect(200);
+
+      const organizations = Array.isArray(response.body)
+        ? response.body
+        : response.body.items ?? response.body.data ?? [];
+
+      expect(Array.isArray(organizations)).toBe(true);
+      expect(organizations).toHaveLength(1);
+
+      expect(organizations[0]).toMatchObject({
+        id: alice.organizationId,
+      });
+    });
   });
 
-  it('GET /organizations/:id returns the org for a member', async () => {
-    const alice = await registerUser(ctx.app);
+  describe('GET /organizations/:id', () => {
+    it('should return the organization for an authorized member', async () => {
+      const alice = await registerUser(ctx.app);
 
-    const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${alice.organizationId}`)
-      .set(bearer(alice.accessToken))
-      .expect(200);
+      const response = await request(ctx.app.getHttpServer())
+        .get(`/api/v1/organizations/${alice.organizationId}`)
+        .set(bearer(alice.accessToken))
+        .expect(200);
 
-    expect(res.body.id).toBe(alice.organizationId);
+      expect(response.body).toMatchObject({
+        id: alice.organizationId,
+      });
+    });
+
+    it('should reject access from a non-member', async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
+
+      const bob = await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
+
+      const response = await request(ctx.app.getHttpServer())
+        .get(`/api/v1/organizations/${alice.organizationId}`)
+        .set(bearer(bob.accessToken));
+
+      expect([403, 404]).toContain(response.status);
+    });
+
+    it('should return 404 for an unknown organization ID', async () => {
+      const alice = await registerUser(ctx.app);
+
+      await request(ctx.app.getHttpServer())
+        .get(
+          '/api/v1/organizations/00000000-0000-0000-0000-000000000000',
+        )
+        .set(bearer(alice.accessToken))
+        .expect(404);
+    });
   });
 
-  it('GET /organizations/:id rejects non-members (403 or 404)', async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    const bob = await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('GET /organizations/:id/members', () => {
+    it('should list the organization members, including the owner', async () => {
+      const alice = await registerUser(ctx.app);
 
-    const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${alice.organizationId}`)
-      .set(bearer(bob.accessToken));
+      const response = await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/organizations/${alice.organizationId}/members`,
+        )
+        .set(bearer(alice.accessToken))
+        .expect(200);
 
-    expect([403, 404]).toContain(res.status);
-  });
+      const members = Array.isArray(response.body)
+        ? response.body
+        : response.body.items ?? response.body.data ?? [];
 
-  it('GET /organizations/:id returns 404 for unknown id', async () => {
-    const alice = await registerUser(ctx.app);
+      expect(Array.isArray(members)).toBe(true);
+      expect(members.length).toBeGreaterThanOrEqual(1);
 
-    await request(ctx.app.getHttpServer())
-      .get('/api/v1/organizations/00000000-0000-0000-0000-000000000000')
-      .set(bearer(alice.accessToken))
-      .expect(404);
-  });
-
-  it('GET /organizations/:id/members lists at least the owner', async () => {
-    const alice = await registerUser(ctx.app);
-
-    const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${alice.organizationId}/members`)
-      .set(bearer(alice.accessToken))
-      .expect(200);
-
-    const items = Array.isArray(res.body) ? res.body : res.body.items;
-    expect(items.length).toBeGreaterThanOrEqual(1);
-    expect(items[0].role).toBe('OWNER');
+      expect(members).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            role: 'OWNER',
+          }),
+        ]),
+      );
+    });
   });
 });
