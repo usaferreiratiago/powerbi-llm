@@ -1,6 +1,10 @@
-// test/measures.e2e-spec.ts
+
 import request from 'supertest';
-import { TestContext, createTestApp, closeTestApp } from './utils/app';
+import {
+  TestContext,
+  createTestApp,
+  closeTestApp,
+} from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser, bearer } from './utils/auth';
 
@@ -10,30 +14,40 @@ describe('Measures (e2e)', () => {
   let modelId: string;
   let measuresUrl: string;
 
-  beforeAll(async () => {
-    ctx = await createTestApp();
-  });
-
   beforeEach(async () => {
+    ctx = await createTestApp();
+
     await cleanDb(ctx.prisma);
+
     user = await registerUser(ctx.app);
 
-    const modelRes = await request(ctx.app.getHttpServer())
-      .post(`/api/v1/organizations/${user.organizationId}/semantic-models`)
+    const modelResponse = await request(ctx.app.getHttpServer())
+      .post(
+        `/api/v1/organizations/${user.organizationId}/semantic-models`,
+      )
       .set(bearer(user.accessToken))
-      .send({ name: 'Measure Host' })
+      .send({
+        name: 'Measure Host',
+      })
       .expect(201);
 
-    modelId = modelRes.body.id;
-    measuresUrl = `/api/v1/organizations/${user.organizationId}/semantic-models/${modelId}/measures`;
+    expect(modelResponse.body.id).toEqual(expect.any(String));
+
+    modelId = modelResponse.body.id;
+
+    measuresUrl =
+      `/api/v1/organizations/${user.organizationId}` +
+      `/semantic-models/${modelId}/measures`;
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await closeTestApp(ctx);
   });
 
-  async function createMeasure(overrides: Record<string, unknown> = {}) {
-    const res = await request(ctx.app.getHttpServer())
+  async function createMeasure(
+    overrides: Record<string, unknown> = {},
+  ) {
+    const response = await request(ctx.app.getHttpServer())
       .post(measuresUrl)
       .set(bearer(user.accessToken))
       .send({
@@ -42,81 +56,122 @@ describe('Measures (e2e)', () => {
         ...overrides,
       })
       .expect(201);
-    return res.body;
+
+    expect(response.body.id).toEqual(expect.any(String));
+
+    return response.body;
   }
 
-  it('POST creates an unapproved measure', async () => {
-    const m = await createMeasure();
-    expect(m).toMatchObject({ name: 'Total Revenue', approved: false });
+  describe('POST /measures', () => {
+    it('should create a measure with approval disabled by default', async () => {
+      const measure = await createMeasure();
+
+      expect(measure).toMatchObject({
+        name: 'Total Revenue',
+        expression: 'SUM(Sales[Amount])',
+        approved: false,
+      });
+    });
+
+    it('should reject duplicate measure names within the same semantic model', async () => {
+      await createMeasure({
+        name: 'Duplicate',
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post(measuresUrl)
+        .set(bearer(user.accessToken))
+        .send({
+          name: 'Duplicate',
+          expression: 'X',
+        })
+        .expect(409);
+    });
   });
 
-  it('POST rejects duplicate name in the same model (409)', async () => {
-    await createMeasure({ name: 'Duplicate' });
-    await request(ctx.app.getHttpServer())
-      .post(measuresUrl)
-      .set(bearer(user.accessToken))
-      .send({ name: 'Duplicate', expression: 'X' })
-      .expect(409);
+  describe('POST /measures/:id/approve', () => {
+    it('should approve an existing measure', async () => {
+      const measure = await createMeasure();
+
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${measuresUrl}/${measure.id}/approve`)
+        .set(bearer(user.accessToken))
+        .expect(201);
+
+      expect(response.body).toMatchObject({
+        id: measure.id,
+        approved: true,
+      });
+    });
   });
 
-  it('POST /:id/approve marks the measure approved', async () => {
-    const m = await createMeasure();
+  describe('PATCH /measures/:id', () => {
+    it('should update an approved measure and revoke its approval', async () => {
+      const measure = await createMeasure();
 
-    const res = await request(ctx.app.getHttpServer())
-      .post(`${measuresUrl}/${m.id}/approve`)
-      .set(bearer(user.accessToken))
-      .expect(201);
+      await request(ctx.app.getHttpServer())
+        .post(`${measuresUrl}/${measure.id}/approve`)
+        .set(bearer(user.accessToken))
+        .expect(201);
 
-    expect(res.body.approved).toBe(true);
+      const updatedExpression = 'SUM(Sales[Amount]) * 1.1';
+
+      const response = await request(ctx.app.getHttpServer())
+        .patch(`${measuresUrl}/${measure.id}`)
+        .set(bearer(user.accessToken))
+        .send({
+          expression: updatedExpression,
+        })
+        .expect(200);
+
+      expect(response.body).toMatchObject({
+        id: measure.id,
+        expression: updatedExpression,
+        approved: false,
+      });
+    });
   });
 
-  it('PATCH on an approved measure revokes approval (business rule)', async () => {
-    const m = await createMeasure();
+  describe('POST /measures/:id/revoke', () => {
+    it('should revoke approval from an approved measure', async () => {
+      const measure = await createMeasure();
 
-    await request(ctx.app.getHttpServer())
-      .post(`${measuresUrl}/${m.id}/approve`)
-      .set(bearer(user.accessToken))
-      .expect(201);
+      await request(ctx.app.getHttpServer())
+        .post(`${measuresUrl}/${measure.id}/approve`)
+        .set(bearer(user.accessToken))
+        .expect(201);
 
-    const patched = await request(ctx.app.getHttpServer())
-      .patch(`${measuresUrl}/${m.id}`)
-      .set(bearer(user.accessToken))
-      .send({ expression: 'SUM(Sales[Amount]) * 1.1' })
-      .expect(200);
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${measuresUrl}/${measure.id}/revoke`)
+        .set(bearer(user.accessToken))
+        .expect(201);
 
-    expect(patched.body.approved).toBe(false);
-    expect(patched.body.expression).toBe('SUM(Sales[Amount]) * 1.1');
+      expect(response.body).toMatchObject({
+        id: measure.id,
+        approved: false,
+      });
+    });
   });
 
-  it('POST /:id/revoke clears approval', async () => {
-    const m = await createMeasure();
-    await request(ctx.app.getHttpServer())
-      .post(`${measuresUrl}/${m.id}/approve`)
-      .set(bearer(user.accessToken))
-      .expect(201);
+  describe('DELETE /measures/:id', () => {
+    it('should delete an existing measure', async () => {
+      const measure = await createMeasure();
 
-    const res = await request(ctx.app.getHttpServer())
-      .post(`${measuresUrl}/${m.id}/revoke`)
-      .set(bearer(user.accessToken))
-      .expect(201);
+      await request(ctx.app.getHttpServer())
+        .delete(`${measuresUrl}/${measure.id}`)
+        .set(bearer(user.accessToken))
+        .expect(200);
 
-    expect(res.body.approved).toBe(false);
-  });
+      const response = await request(ctx.app.getHttpServer())
+        .get(measuresUrl)
+        .set(bearer(user.accessToken))
+        .expect(200);
 
-  it('DELETE removes the measure', async () => {
-    const m = await createMeasure();
+      const items = Array.isArray(response.body)
+        ? response.body
+        : response.body.items;
 
-    await request(ctx.app.getHttpServer())
-      .delete(`${measuresUrl}/${m.id}`)
-      .set(bearer(user.accessToken))
-      .expect(200);
-
-    const list = await request(ctx.app.getHttpServer())
-      .get(measuresUrl)
-      .set(bearer(user.accessToken))
-      .expect(200);
-
-    const items = Array.isArray(list.body) ? list.body : list.body.items;
-    expect(items).toHaveLength(0);
+      expect(items).toHaveLength(0);
+    });
   });
 });
