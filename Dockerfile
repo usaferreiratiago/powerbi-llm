@@ -5,20 +5,25 @@ FROM node:22-slim AS build
 WORKDIR /app
 
 ENV NODE_ENV=development
+ENV PYTHON=/usr/bin/python3
 
-# Install system dependencies required by Prisma
+# Install native build dependencies required by better-sqlite3
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl \
+    && apt-get install -y --no-install-recommends \
+        openssl \
+        ca-certificates \
+        python3 \
+        make \
+        g++ \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy package manifests and Prisma configuration
 COPY package.json package-lock.json prisma.config.ts ./
 
-# Copy Prisma schema before installing dependencies
+# Copy Prisma schema
 COPY prisma ./prisma
 
-# Install dependencies and generate Prisma Client.
-# The temporary SQLite URL is only used during the build.
+# Install dependencies and generate Prisma Client
 RUN DATABASE_URL="file:./dev.db" npm ci
 
 # Copy application source and build configuration
@@ -28,7 +33,7 @@ COPY src ./src
 # Build the application
 RUN npm run build
 
-# Remove development dependencies from the production installation
+# Remove development dependencies
 RUN npm prune --omit=dev
 
 
@@ -39,15 +44,18 @@ ENV NODE_ENV=production
 
 WORKDIR /app
 
-# Install runtime system dependencies required by Prisma
+# Install runtime dependencies only
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl \
+    && apt-get install -y --no-install-recommends \
+        openssl \
+        ca-certificates \
+        libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy production dependencies
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 
-# Copy compiled application, including generated Prisma Client files
+# Copy compiled application
 COPY --from=build --chown=node:node /app/dist ./dist
 
 # Copy package metadata
