@@ -9,7 +9,10 @@ import { randomBytes, scryptSync } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
 import { Role } from '../generated/prisma/enums'
 import { PrismaService } from '../prisma/prisma.service'
-import { AddMemberDto, UpdateMemberRoleDto } from './dto/members.dto'
+import {
+  AddOrganizationMemberDto,
+  UpdateMemberRoleDto,
+} from './dto/members.dto'
 
 @Injectable()
 export class MembersService {
@@ -57,7 +60,8 @@ export class MembersService {
     nextRole?: Role,
   ) {
     const removingOwnerPrivileges =
-      currentRole === Role.OWNER && (nextRole === undefined || nextRole !== Role.OWNER)
+      currentRole === Role.OWNER &&
+      (nextRole === undefined || nextRole !== Role.OWNER)
 
     if (!removingOwnerPrivileges) {
       return
@@ -103,7 +107,7 @@ export class MembersService {
     })
   }
 
-  async add(orgId: string, actorId: string, dto: AddMemberDto) {
+  async add(orgId: string, actorId: string, dto: AddOrganizationMemberDto) {
     const normalizedEmail = dto.email.trim().toLowerCase()
     const assignedRole = dto.role ?? Role.VIEWER
 

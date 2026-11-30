@@ -9,12 +9,13 @@ import {
 } from 'class-validator'
 import { Role } from '../../generated/prisma/enums'
 
-export class AddMemberDto {
+export class AddOrganizationMemberDto {
   @ApiProperty({
     description: 'Email address of the user to add to the organization.',
     example: 'analyst@example.com',
   })
   @IsEmail()
+  @MaxLength(320)
   email!: string
 
   @ApiPropertyOptional({

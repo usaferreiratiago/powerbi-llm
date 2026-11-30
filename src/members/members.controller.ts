@@ -18,7 +18,10 @@ import {
 import { Roles } from '../common/decorators/roles.decorator'
 import { OrgAccessGuard } from '../common/guards/org-access.guard'
 import { Role } from '../generated/prisma/enums'
-import { AddMemberDto, UpdateMemberRoleDto } from './dto/members.dto'
+import {
+  AddOrganizationMemberDto,
+  UpdateMemberRoleDto,
+} from './dto/members.dto'
 import { MembersService } from './members.service'
 
 @ApiTags('members')
@@ -41,7 +44,7 @@ export class MembersController {
   add(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @CurrentUser() user: AuthUser,
-    @Body() dto: AddMemberDto,
+    @Body() dto: AddOrganizationMemberDto,
   ) {
     return this.membersService.add(orgId, user.sub, dto)
   }
