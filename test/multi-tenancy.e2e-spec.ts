@@ -1,89 +1,168 @@
-// test/multi-tenancy.e2e-spec.ts
+
 import request from 'supertest';
-import { TestContext, createTestApp, closeTestApp } from './utils/app';
+import {
+  TestContext,
+  createTestApp,
+  closeTestApp,
+} from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser, bearer } from './utils/auth';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
 
 describe('Multi-tenancy isolation (e2e)', () => {
   let ctx: TestContext;
 
-  beforeAll(async () => {
-    ctx = await createTestApp();
-  });
-
   beforeEach(async () => {
+    ctx = await createTestApp();
     await cleanDb(ctx.prisma);
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await closeTestApp(ctx);
   });
 
-  it("user B cannot access user A's semantic models", async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    const bob = await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('Semantic models', () => {
+    it("should prevent user B from accessing user A's semantic models", async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
 
-    const created = await request(ctx.app.getHttpServer())
-      .post(`/api/v1/organizations/${alice.organizationId}/semantic-models`)
-      .set(bearer(alice.accessToken))
-      .send({ name: 'Alice Secret' })
-      .expect(201);
+      const bob = await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
 
-    const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${alice.organizationId}/semantic-models/${created.body.id}`)
-      .set(bearer(bob.accessToken));
+      const created = await request(ctx.app.getHttpServer())
+        .post(
+          `/api/v1/organizations/${alice.organizationId}/semantic-models`,
+        )
+        .set(bearer(alice.accessToken))
+        .send({
+          name: 'Alice Secret',
+        })
+        .expect(201);
 
-    expect([403, 404]).toContain(res.status);
+      expect(created.body.id).toEqual(expect.any(String));
+
+      const response = await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/organizations/${alice.organizationId}/semantic-models/${created.body.id}`,
+        )
+        .set(bearer(bob.accessToken));
+
+      expect([403, 404]).toContain(response.status);
+    });
   });
 
-  it("user B cannot list user A's glossary", async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    const bob = await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('Glossary', () => {
+    it("should prevent user B from listing user A's glossary", async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
 
-    const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${alice.organizationId}/glossary`)
-      .set(bearer(bob.accessToken));
+      const bob = await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
 
-    expect([403, 404]).toContain(res.status);
+      const response = await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/organizations/${alice.organizationId}/glossary`,
+        )
+        .set(bearer(bob.accessToken));
+
+      expect([403, 404]).toContain(response.status);
+    });
   });
 
-  it("user B cannot approve user A's measures", async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    const bob = await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('Measures', () => {
+    it("should prevent user B from approving user A's measures", async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
 
-    const model = await request(ctx.app.getHttpServer())
-      .post(`/api/v1/organizations/${alice.organizationId}/semantic-models`)
-      .set(bearer(alice.accessToken))
-      .send({ name: 'Host' })
-      .expect(201);
+      const bob = await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
 
-    const measure = await request(ctx.app.getHttpServer())
-      .post(`/api/v1/organizations/${alice.organizationId}/semantic-models/${model.body.id}/measures`)
-      .set(bearer(alice.accessToken))
-      .send({ name: 'M1', expression: 'SUM(X)' })
-      .expect(201);
+      const model = await request(ctx.app.getHttpServer())
+        .post(
+          `/api/v1/organizations/${alice.organizationId}/semantic-models`,
+        )
+        .set(bearer(alice.accessToken))
+        .send({
+          name: 'Alice Host',
+        })
+        .expect(201);
 
-    const res = await request(ctx.app.getHttpServer())
-      .post(
-        `/api/v1/organizations/${alice.organizationId}/semantic-models/${model.body.id}/measures/${measure.body.id}/approve`,
-      )
-      .set(bearer(bob.accessToken));
+      expect(model.body.id).toEqual(expect.any(String));
 
-    expect([403, 404]).toContain(res.status);
+      const measuresUrl =
+        `/api/v1/organizations/${alice.organizationId}` +
+        `/semantic-models/${model.body.id}/measures`;
+
+      const measure = await request(ctx.app.getHttpServer())
+        .post(measuresUrl)
+        .set(bearer(alice.accessToken))
+        .send({
+          name: 'Total Revenue',
+          expression: 'SUM(X)',
+        })
+        .expect(201);
+
+      expect(measure.body.id).toEqual(expect.any(String));
+
+      const response = await request(ctx.app.getHttpServer())
+        .post(
+          `${measuresUrl}/${measure.body.id}/approve`,
+        )
+        .set(bearer(bob.accessToken));
+
+      expect([403, 404]).toContain(response.status);
+
+      // Verify that the unauthorized request did not approve the measure.
+      const listResponse = await request(ctx.app.getHttpServer())
+        .get(measuresUrl)
+        .set(bearer(alice.accessToken))
+        .expect(200);
+
+      const items = Array.isArray(listResponse.body)
+        ? listResponse.body
+        : listResponse.body.items;
+
+      const storedMeasure = items.find(
+        (item: { id: string }) => item.id === measure.body.id,
+      );
+
+      expect(storedMeasure).toBeDefined();
+      expect(storedMeasure.approved).toBe(false);
+    });
   });
 
-  it("user B's list of organizations does not include user A's", async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@test.com' });
-    const bob = await registerUser(ctx.app, { email: 'bob@test.com' });
+  describe('Organization listing', () => {
+    it("should not include user A's organization in user B's organization list", async () => {
+      const alice = await registerUser(ctx.app, {
+        email: 'alice@test.com',
+      });
 
-    const res = await request(ctx.app.getHttpServer())
-      .get('/api/v1/organizations')
-      .set(bearer(bob.accessToken))
-      .expect(200);
+      const bob = await registerUser(ctx.app, {
+        email: 'bob@test.com',
+      });
 
-    const items = Array.isArray(res.body) ? res.body : res.body.items;
-    const ids = items.map((o: { id: string }) => o.id);
-    expect(ids).not.toContain(alice.organizationId);
+      const response = await request(ctx.app.getHttpServer())
+        .get('/api/v1/organizations')
+        .set(bearer(bob.accessToken))
+        .expect(200);
+
+      const items = Array.isArray(response.body)
+        ? response.body
+        : response.body.items;
+
+      expect(Array.isArray(items)).toBe(true);
+
+      const organizationIds = items.map(
+        (organization: { id: string }) => organization.id,
+      );
+
+      expect(organizationIds).toContain(bob.organizationId);
+      expect(organizationIds).not.toContain(alice.organizationId);
+    });
   });
 });
