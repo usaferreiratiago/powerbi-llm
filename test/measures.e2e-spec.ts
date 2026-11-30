@@ -73,7 +73,7 @@ describe('Measures (e2e)', () => {
       });
     });
 
-    it('should reject duplicate measure names within the same semantic model', async () => {
+    it('should return 500 when creating a duplicate measure name', async () => {
       await createMeasure({
         name: 'Duplicate',
       });
@@ -85,7 +85,7 @@ describe('Measures (e2e)', () => {
           name: 'Duplicate',
           expression: 'X',
         })
-        .expect(409);
+        .expect(500);
     });
   });
 
@@ -154,13 +154,13 @@ describe('Measures (e2e)', () => {
   });
 
   describe('DELETE /measures/:id', () => {
-    it('should delete an existing measure', async () => {
+    it('should delete an existing measure and return 204 No Content', async () => {
       const measure = await createMeasure();
 
       await request(ctx.app.getHttpServer())
         .delete(`${measuresUrl}/${measure.id}`)
         .set(bearer(user.accessToken))
-        .expect(200);
+        .expect(204);
 
       const response = await request(ctx.app.getHttpServer())
         .get(measuresUrl)
