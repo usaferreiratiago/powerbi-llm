@@ -13,6 +13,7 @@ import {
   ExecutionContext,
   HttpException,
   INestApplication,
+  ServiceUnavailableException,
   ValidationPipe,
   VersioningType,
 } from '@nestjs/common'
@@ -308,13 +309,12 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       await app.init()
 
       expect(service).toBeDefined()
+      expect(ServiceUnavailableException.prototype).toBeInstanceOf(HttpException)
 
       const res = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
-        .expect(
-          ServiceUnavailableException.prototype instanceof HttpException ? 503 : 503,
-        )
+        .expect(503)
 
       expect(res.body.message).toMatch(/access token/i)
     })
