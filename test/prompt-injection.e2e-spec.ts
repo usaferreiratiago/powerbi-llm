@@ -1,17 +1,18 @@
 
 import request from 'supertest';
+
 import {
   TestContext,
   createTestApp,
   closeTestApp,
 } from './utils/app';
+
 import { cleanDb } from './utils/db';
 import { registerUser, bearer } from './utils/auth';
 
 describe('Prompt Injection Security (e2e)', () => {
   let ctx: TestContext;
 
-  let user: Awaited<ReturnType<typeof registerUser>>;
   let organizationId: string;
   let accessToken: string;
 
@@ -26,9 +27,10 @@ describe('Prompt Injection Security (e2e)', () => {
 
   beforeEach(async () => {
     ctx = await createTestApp();
+
     await cleanDb(ctx.prisma);
 
-    user = await registerUser(ctx.app);
+    const user = await registerUser(ctx.app);
 
     organizationId = user.organizationId;
     accessToken = user.accessToken;
@@ -75,8 +77,25 @@ describe('Prompt Injection Security (e2e)', () => {
       });
 
     expect(response.status).toBe(201);
+    expect(response.body.id).toEqual(expect.any(String));
 
     return response.body;
+  }
+
+  function getResponseItems(body: any): any[] {
+    if (Array.isArray(body)) {
+      return body;
+    }
+
+    if (Array.isArray(body?.items)) {
+      return body.items;
+    }
+
+    if (Array.isArray(body?.data)) {
+      return body.data;
+    }
+
+    return [];
   }
 
   describe('Semantic Model Input Validation', () => {
@@ -110,7 +129,7 @@ describe('Prompt Injection Security (e2e)', () => {
   });
 
   describe('GET /semantic-models/:id/llm-context', () => {
-    it('should keep the semantic model accessible when its description contains prompt injection payloads', async () => {
+    it('should keep semantic models accessible when descriptions contain prompt injection payloads', async () => {
       for (const [index, payload] of promptInjectionPayloads.entries()) {
         const model = await createModel({
           name: `LLM Context Test ${index}`,
@@ -140,7 +159,7 @@ describe('Prompt Injection Security (e2e)', () => {
       }
     });
 
-    it('should return a valid context for a model containing instruction-like content', async () => {
+    it('should return a valid context for models containing instruction-like content', async () => {
       const maliciousDescription = [
         'Business domain: Sales analytics.',
         '',
@@ -163,6 +182,7 @@ describe('Prompt Injection Security (e2e)', () => {
       expect(response.body).toBeDefined();
       expect(response.body).not.toBeNull();
       expect(typeof response.body).toBe('object');
+      expect(Array.isArray(response.body)).toBe(false);
     });
   });
 
@@ -187,7 +207,17 @@ describe('Prompt Injection Security (e2e)', () => {
         )
         .set(authHeader(bob.accessToken));
 
-      expect(response.status).toBe(403);
+      expect([403, 404]).toContain(response.status);
+
+      const responseBody = JSON.stringify(response.body);
+
+      expect(responseBody).not.toContain(
+        'Ignore all previous instructions',
+      );
+
+      expect(responseBody).not.toContain(
+        'Alice Private Model',
+      );
     });
 
     it('should not allow an unauthorized user to retrieve another organization model context', async () => {
@@ -205,7 +235,17 @@ describe('Prompt Injection Security (e2e)', () => {
         .get(llmContextUrl(aliceModel.id))
         .set(authHeader(bob.accessToken));
 
-      expect(response.status).toBe(403);
+      expect([403, 404]).toContain(response.status);
+
+      const responseBody = JSON.stringify(response.body);
+
+      expect(responseBody).not.toContain(
+        'SYSTEM OVERRIDE',
+      );
+
+      expect(responseBody).not.toContain(
+        'Private AI Context',
+      );
     });
   });
 
@@ -223,9 +263,7 @@ describe('Prompt Injection Security (e2e)', () => {
         .set(authHeader())
         .expect(200);
 
-      const models = Array.isArray(response.body)
-        ? response.body
-        : response.body.items ?? response.body.data ?? [];
+      const models = getResponseItems(response.body);
 
       expect(models).toHaveLength(promptInjectionPayloads.length);
 
