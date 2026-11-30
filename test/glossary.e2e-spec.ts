@@ -1,4 +1,3 @@
-// test/glossary.e2e-spec.ts
 
 import request from 'supertest';
 import {
@@ -30,7 +29,7 @@ describe('Glossary (e2e)', () => {
 
   describe('POST /api/v1/organizations/:organizationId/glossary', () => {
     it('creates a glossary term successfully', async () => {
-      const res = await request(ctx.app.getHttpServer())
+      const response = await request(ctx.app.getHttpServer())
         .post(url)
         .set(bearer(user.accessToken))
         .send({
@@ -39,16 +38,29 @@ describe('Glossary (e2e)', () => {
         })
         .expect(201);
 
-      expect(res.body).toMatchObject({
+      expect(response.body).toMatchObject({
         term: 'Revenue',
         definition: 'Money earned',
       });
 
-      expect(res.body.id).toEqual(expect.any(String));
-      expect(res.body.organizationId).toBe(user.organizationId);
+      expect(response.body.id).toEqual(expect.any(String));
+      expect(response.body.organizationId).toBe(user.organizationId);
+
+      const savedTerm = await ctx.prisma.glossaryTerm.findUnique({
+        where: {
+          id: response.body.id,
+        },
+      });
+
+      expect(savedTerm).not.toBeNull();
+      expect(savedTerm).toMatchObject({
+        term: 'Revenue',
+        definition: 'Money earned',
+        organizationId: user.organizationId,
+      });
     });
 
-    it('returns 500 when creating a duplicate term within the same organization', async () => {
+    it('returns 409 Conflict when creating a duplicate term within the same organization', async () => {
       const term = {
         term: 'Revenue',
         definition: 'Money earned',
@@ -60,14 +72,16 @@ describe('Glossary (e2e)', () => {
         .send(term)
         .expect(201);
 
-      await request(ctx.app.getHttpServer())
+      const response = await request(ctx.app.getHttpServer())
         .post(url)
         .set(bearer(user.accessToken))
         .send({
           ...term,
           definition: 'Another definition',
         })
-        .expect(500);
+        .expect(409);
+
+      expect(response.body).toBeDefined();
     });
   });
 
@@ -94,6 +108,18 @@ describe('Glossary (e2e)', () => {
         id: created.body.id,
         term: 'Gross Margin',
         definition: 'New definition',
+        organizationId: user.organizationId,
+      });
+
+      const savedTerm = await ctx.prisma.glossaryTerm.findUnique({
+        where: {
+          id: created.body.id,
+        },
+      });
+
+      expect(savedTerm).toMatchObject({
+        term: 'Gross Margin',
+        definition: 'New definition',
       });
     });
   });
@@ -114,14 +140,21 @@ describe('Glossary (e2e)', () => {
         .set(bearer(user.accessToken))
         .expect(204);
 
-      // Verify that the deleted term no longer exists.
-      const terms = await ctx.prisma.glossaryTerm.findMany({
+      const deletedTerm = await ctx.prisma.glossaryTerm.findUnique({
+        where: {
+          id: created.body.id,
+        },
+      });
+
+      expect(deletedTerm).toBeNull();
+
+      const remainingTerms = await ctx.prisma.glossaryTerm.findMany({
         where: {
           organizationId: user.organizationId,
         },
       });
 
-      expect(terms).toHaveLength(0);
+      expect(remainingTerms).toHaveLength(0);
     });
   });
 });
