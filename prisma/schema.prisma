@@ -1,13 +1,12 @@
 generator client {
-  provider     = "prisma-client"
-  output       = "../src/generated/prisma"
-  moduleFormat = "cjs"
-  importFileExtension  = ""
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "cjs"
+  importFileExtension = ""
 }
 
 datasource db {
   provider = "sqlite"
-  
 }
 
 enum Role {
@@ -76,15 +75,17 @@ model Membership {
 }
 
 model SemanticModel {
-  id             String      @id @default(uuid(7))
-  organizationId String
-  name           String
-  description    String?
-  sourceType     SourceType  @default(POWER_BI)
-  status         ModelStatus @default(DRAFT)
-  version        Int         @default(1)
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  id                String      @id @default(uuid(7))
+  organizationId    String
+  name              String
+  description       String?
+  sourceType        SourceType  @default(POWER_BI)
+  status            ModelStatus @default(DRAFT)
+  version           Int         @default(1)
+  fabricWorkspaceId String?
+  fabricArtifactId  String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   measures     Measure[]
@@ -102,7 +103,7 @@ model Measure {
   expression         String
   description        String?
   businessDefinition String?
-  synonyms           Json     @default("[]")   // 👈 era String[]
+  synonyms           Json     @default("[]")
   approved           Boolean  @default(false)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
@@ -120,7 +121,7 @@ model GlossaryTerm {
   organizationId String
   term           String
   definition     String
-  synonyms       Json     @default("[]")   // 👈 era String[]
+  synonyms       Json     @default("[]")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
