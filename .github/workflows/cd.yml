@@ -43,7 +43,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
+      - name: Build and publish Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -57,28 +57,51 @@ jobs:
 
   deploy:
     name: Deploy Application
-    needs: image
+    needs:
+      - image
     runs-on: ubuntu-latest
 
+    env:
+      DEPLOY_HOOK_URL: ${{ secrets.DEPLOY_HOOK_URL }}
+
     steps:
+      - name: Check deployment configuration
+        id: deployment
+        shell: bash
+        run: |
+          if [ -z "${DEPLOY_HOOK_URL:-}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Deployment hook is not configured. Skipping deployment."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Deployment hook is configured."
+          fi
+
       - name: Trigger deployment
+        if: steps.deployment.outputs.configured == 'true'
         shell: bash
         env:
-          DEPLOY_HOOK_URL: ${{ secrets.DEPLOY_HOOK_URL }}
           IMAGE_NAME: ${{ needs.image.outputs.image }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          if [ -z "$DEPLOY_HOOK_URL" ]; then
-            echo "::error::DEPLOY_HOOK_URL secret is not configured."
-            exit 1
-          fi
+          set -euo pipefail
 
           echo "Triggering deployment for ${IMAGE_NAME}:${IMAGE_TAG}"
 
-          curl --fail --silent --show-error \
+          curl \
+            --fail \
+            --silent \
+            --show-error \
             --retry 3 \
             --retry-delay 5 \
             --request POST \
             "$DEPLOY_HOOK_URL"
 
           echo "Deployment hook triggered successfully."
+
+      - name: Report skipped deployment
+        if: steps.deployment.outputs.configured == 'false'
+        shell: bash
+        run: |
+          echo "Docker image was published successfully."
+          echo "Deployment was skipped because DEPLOY_HOOK_URL is not configured."
