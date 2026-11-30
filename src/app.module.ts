@@ -14,6 +14,7 @@ import { SemanticModelsModule } from './semantic-models/semantic-models.module';
 import { MeasuresModule } from './measures/measures.module';
 import { GlossaryModule } from './glossary/glossary.module';
 import { HealthModule } from './health/health.module';
+import { FabricModule } from './fabric/fabric.module';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { HealthModule } from './health/health.module';
     MeasuresModule,
     GlossaryModule,
     HealthModule,
+    FabricModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
