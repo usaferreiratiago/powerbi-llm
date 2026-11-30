@@ -76,7 +76,6 @@
     "jest": "^29.7.0",
     "pino-pretty": "^13.2.0",
     "prettier": "^3.10.1",
-    "prisma": "^8.0.0-rc.36",
     "supertest": "^7.3.2",
     "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
