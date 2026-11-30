@@ -151,3 +151,4 @@ jobs:
           echo "Docker image was published successfully."
           echo "Deployment was skipped because DEPLOY_HOOK_URL is not configured."
           echo "Configure DEPLOY_HOOK_URL in repository Actions secrets to enable deployment."
+          
