@@ -18,6 +18,7 @@ import { FabricModule } from './fabric/fabric.module';
 import { MembersModule } from './members/members.module';
 import { CompanyModule } from "./company/company.module";
 import { AiModule } from "./ai/ai.module";
+import { TmdlModule } from "./tmdl/tmdl.module";
 
 
 
@@ -47,6 +48,7 @@ import { AiModule } from "./ai/ai.module";
     MembersModule,
     CompanyModule,
     AiModule,
+    TmdlModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
