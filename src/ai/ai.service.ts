@@ -11,6 +11,7 @@ import {
   scryptSync,
 } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
+import { AiProvider as PrismaAiProvider } from '../generated/prisma/enums'
 import { PrismaService } from '../prisma/prisma.service'
 import { AiProvider, GenerateAiDto, SaveAiConfigDto } from './dto/ai.dto'
 
@@ -89,12 +90,21 @@ export class AiService {
     this.encryptionKey = scryptSync(secret, 'powerbi-llm-ai-salt', 32)
   }
 
+  private toDtoProvider(value: PrismaAiProvider | AiProvider): AiProvider {
+    return value as unknown as AiProvider
+  }
+
+  private toPrismaProvider(value: AiProvider | PrismaAiProvider): PrismaAiProvider {
+    return value as unknown as PrismaAiProvider
+  }
+
   getCatalog(): AiProviderCatalogItem[] {
     return Object.values(AI_PROVIDER_CATALOG)
   }
 
-  getProviderCatalog(provider: AiProvider): AiProviderCatalogItem {
-    const item = AI_PROVIDER_CATALOG[provider]
+  getProviderCatalog(provider: AiProvider | PrismaAiProvider): AiProviderCatalogItem {
+    const dtoProvider = this.toDtoProvider(provider)
+    const item = AI_PROVIDER_CATALOG[dtoProvider]
     if (!item) {
       throw new BadRequestException(`Unsupported AI provider: ${String(provider)}`)
     }
@@ -157,7 +167,7 @@ export class AiService {
   private serializeConfig(record: {
     id: string
     organizationId: string
-    provider: AiProvider
+    provider: PrismaAiProvider | AiProvider
     model: string
     encryptedKey: string | null
     keyHint: string | null
@@ -168,7 +178,8 @@ export class AiService {
     createdAt: Date
     updatedAt: Date
   }) {
-    const catalog = this.getProviderCatalog(record.provider)
+    const provider = this.toDtoProvider(record.provider)
+    const catalog = this.getProviderCatalog(provider)
     const envFallbackAvailable = Boolean(
       process.env[catalog.envKeyName]?.trim(),
     )
@@ -176,7 +187,7 @@ export class AiService {
     return {
       id: record.id,
       organizationId: record.organizationId,
-      provider: record.provider,
+      provider,
       providerName: catalog.name,
       model: record.model,
       availableModels: catalog.models,
@@ -202,7 +213,7 @@ export class AiService {
     })
 
     const savedByProvider = new Map(
-      savedRows.map((row) => [row.provider, row]),
+      savedRows.map((row) => [this.toDtoProvider(row.provider), row]),
     )
 
     return Object.values(AiProvider).map((provider) => {
@@ -246,11 +257,13 @@ export class AiService {
       throw new BadRequestException('Model name is required.')
     }
 
+    const prismaProvider = this.toPrismaProvider(dto.provider)
+
     const existing = await this.prisma.aiProviderConfig.findUnique({
       where: {
         organizationId_provider: {
           organizationId: orgId,
-          provider: dto.provider,
+          provider: prismaProvider,
         },
       },
     })
@@ -279,7 +292,7 @@ export class AiService {
         await tx.aiProviderConfig.updateMany({
           where: {
             organizationId: orgId,
-            provider: { not: dto.provider },
+            provider: { not: prismaProvider },
           },
           data: { isActive: false },
         })
@@ -289,12 +302,12 @@ export class AiService {
         where: {
           organizationId_provider: {
             organizationId: orgId,
-            provider: dto.provider,
+            provider: prismaProvider,
           },
         },
         create: {
           organizationId: orgId,
-          provider: dto.provider,
+          provider: prismaProvider,
           model,
           encryptedKey,
           keyHint,
@@ -336,12 +349,13 @@ export class AiService {
   async deleteConfig(orgId: string, actorId: string, provider: AiProvider) {
     await this.ensureOrganization(orgId)
     this.getProviderCatalog(provider)
+    const prismaProvider = this.toPrismaProvider(provider)
 
     const existing = await this.prisma.aiProviderConfig.findUnique({
       where: {
         organizationId_provider: {
           organizationId: orgId,
-          provider,
+          provider: prismaProvider,
         },
       },
     })
@@ -377,10 +391,14 @@ export class AiService {
     })
 
     const activeConfig = allConfigs.find((c) => c.isActive) ?? allConfigs[0]
-    const provider = dto.provider ?? activeConfig?.provider ?? AiProvider.GEMINI
+    const provider: AiProvider =
+      dto.provider ??
+      (activeConfig ? this.toDtoProvider(activeConfig.provider) : AiProvider.GEMINI)
     const catalog = this.getProviderCatalog(provider)
 
-    const providerConfig = allConfigs.find((c) => c.provider === provider)
+    const providerConfig = allConfigs.find(
+      (c) => this.toDtoProvider(c.provider) === provider,
+    )
     const model =
       dto.model?.trim() || providerConfig?.model || catalog.defaultModel
 
@@ -403,6 +421,7 @@ export class AiService {
       provider,
       model,
       apiKey,
+      prompt: dto.prompt,
       systemPrompt,
       temperature,
       maxTokens,
