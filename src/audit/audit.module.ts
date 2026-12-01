@@ -1,7 +1,13 @@
-import { Global, Module } from '@nestjs/common';
-import { AuditController } from './audit.controller';
-import { AuditService } from './audit.service';
+import { Global, Module } from '@nestjs/common'
+import { PrismaModule } from '../prisma/prisma.module'
+import { AuditController } from './audit.controller'
+import { AuditService } from './audit.service'
 
 @Global()
-@Module({ controllers: [AuditController], providers: [AuditService], exports: [AuditService] })
+@Module({
+  imports: [PrismaModule],
+  controllers: [AuditController],
+  providers: [AuditService],
+  exports: [AuditService],
+})
 export class AuditModule {}

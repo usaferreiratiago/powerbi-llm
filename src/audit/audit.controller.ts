@@ -1,19 +1,34 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { Role } from '../generated/prisma/enums';
-import { Roles } from '../common/decorators/roles.decorator';
-import { OrgAccessGuard } from '../common/guards/org-access.guard';
-import { PaginationDto } from '../common/dto/pagination.dto';
-import { AuditService } from './audit.service';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Query,
+  UseGuards,
+} from '@nestjs/common'
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger'
+import { Roles } from '../common/decorators/roles.decorator'
+import { OrgAccessGuard } from '../common/guards/org-access.guard'
+import { Role } from '../generated/prisma/enums'
+import { AuditService } from './audit.service'
+import { AuditQueryDto } from './dto/audit-query.dto'
 
-@ApiTags('audit') @ApiBearerAuth()
+@ApiTags('audit')
+@ApiBearerAuth()
 @Controller('organizations/:orgId/audit-logs')
 @UseGuards(OrgAccessGuard)
 export class AuditController {
   constructor(private readonly audit: AuditService) {}
 
-  @Get() @Roles(Role.ADMIN)
-  list(@Param('orgId') orgId: string, @Query() q: PaginationDto) {
-    return this.audit.list(orgId, q);
+  @Get()
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary: 'List paginated audit logs for the organization',
+  })
+  list(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @Query() query: AuditQueryDto,
+  ) {
+    return this.audit.list(orgId, query)
   }
 }
