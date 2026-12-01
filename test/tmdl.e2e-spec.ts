@@ -1,500 +1,334 @@
 import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common'
-import { AiService } from '../ai/ai.service'
-import { AuditService } from '../audit/audit.service'
-import { PrismaService } from '../prisma/prisma.service'
-import { CreateTmdlDto, EnrichTmdlDto, UpdateTmdlDto } from './dto/tmdl.dto'
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals'
+import request from 'supertest'
+import { TestContext, closeTestApp, createTestApp } from './utils/app'
+import { bearer, registerUser } from './utils/auth'
+import { cleanDb } from './utils/db'
 
-type MemberAnnotations = {
-  description?: string
-  synonyms?: string[]
+type TmdlDocumentResponse = {
+  id: string
+  organizationId: string
+  semanticModelId: string | null
+  name: string
+  tableName: string | null
+  rawContent: string
+  enrichedContent: string | null
+  status: string
+  createdAt: string
+  updatedAt: string
 }
 
-type AiEnrichmentPayload = {
-  table?: MemberAnnotations
-  measures?: Record<string, MemberAnnotations>
-  columns?: Record<string, MemberAnnotations>
-}
+const SAMPLE_RAW_TMDL = `table ACTIVE_CUSTOMER_MONTH
+	lineageTag: 1ed64474-25aa-466b-9ede-68352ee31535
 
-type GlossaryEntry = {
-  term: string
-  definition: string
-  synonyms: string[]
-}
+	measure '__superprova Hi ticket' = CALCULATE(SUMX(SCONTRINI, SCONTRINI[INCASSATO_VAL]))
+		formatString: 0
+		isHidden
+		lineageTag: 3fa38af1-3c89-4bd7-a30f-986bdeed7052
 
-@Injectable()
-export class TmdlService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly aiService: AiService,
-    private readonly audit: AuditService,
-  ) {}
+	column ANNO_COD
+		dataType: string
+		lineageTag: d6373dc1-e8e2-4586-b235-316816de138c
+		summarizeBy: none
+		sourceColumn: ANNO_COD
 
-  private extractTableName(rawContent: string): string | null {
-    const match = rawContent.match(/^\s*table\s+('[^']+'|\S+)/im)
-    if (!match?.[1]) {
-      return null
-    }
-    return match[1].replace(/^'|'$/g, '').trim()
-  }
+	column TIER_YTD_COD
+		dataType: string
+		lineageTag: 2ea6e2a0-2311-4706-bc2f-6499a46ba740
+		summarizeBy: none
+		sourceColumn: TIER_YTD_COD`
 
-  private unquoteIdentifier(token: string): string {
-    const trimmed = token.trim()
-    if (
-      trimmed.startsWith("'") &&
-      trimmed.endsWith("'") &&
-      trimmed.length >= 2
-    ) {
-      return trimmed.slice(1, -1).replace(/''/g, "'").trim()
-    }
-    return trimmed
-  }
+describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
+  let ctx: TestContext
 
-  private escapeTmdlString(value: string): string {
-    return value.replace(/\r?\n/g, ' ').replace(/"/g, '\\"').trim()
-  }
+  beforeAll(async () => {
+    ctx = await createTestApp()
+  })
 
-  private async ensureOrganization(orgId: string) {
-    const org = await this.prisma.organization.findUnique({
-      where: { id: orgId },
-      select: { id: true },
-    })
+  beforeEach(async () => {
+    await cleanDb(ctx.prisma)
+  })
 
-    if (!org) {
-      throw new NotFoundException('Organization not found.')
-    }
-  }
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
 
-  private async loadGlossaryEntries(orgId: string): Promise<GlossaryEntry[]> {
-    const rows = await this.prisma.glossaryTerm.findMany({
-      where: { organizationId: orgId },
-      orderBy: { term: 'asc' },
-    })
+  afterAll(async () => {
+    await closeTestApp(ctx)
+  })
 
-    return rows.map((row) => {
-      const rawSynonyms = Array.isArray(row.synonyms) ? row.synonyms : []
-      const synonyms = rawSynonyms
-        .filter((s): s is string => typeof s === 'string')
-        .map((s) => s.trim())
-        .filter(Boolean)
+  it('stores original unannotated TMDL, lists it, and retrieves it without modifying rawContent', async () => {
+    const user = await registerUser(ctx.app)
 
-      return {
-        term: row.term.trim(),
-        definition: row.definition.trim(),
-        synonyms,
-      }
-    })
-  }
-
-  private findGlossaryMatch(
-    targetName: string,
-    glossary: GlossaryEntry[],
-  ): GlossaryEntry | undefined {
-    const normalizedTarget = targetName
-      .toLowerCase()
-      .replace(/[_\s-]+/g, ' ')
-      .trim()
-    if (!normalizedTarget) {
-      return undefined
-    }
-
-    return glossary.find((entry) => {
-      const normalizedTerm = entry.term
-        .toLowerCase()
-        .replace(/[_\s-]+/g, ' ')
-        .trim()
-      if (normalizedTerm === normalizedTarget) {
-        return true
-      }
-
-      return entry.synonyms.some((syn) => {
-        const normalizedSyn = syn
-          .toLowerCase()
-          .replace(/[_\s-]+/g, ' ')
-          .trim()
-        return normalizedSyn === normalizedTarget
+    const createRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
+      .set(bearer(user.accessToken))
+      .send({
+        name: 'ACTIVE_CUSTOMER_MONTH.tmdl',
+        rawContent: SAMPLE_RAW_TMDL,
       })
-    })
-  }
+      .expect(201)
 
-  private async generateAiEnrichment(
-    orgId: string,
-    actorId: string,
-    rawContent: string,
-    glossary: GlossaryEntry[],
-    dto: EnrichTmdlDto,
-  ): Promise<AiEnrichmentPayload> {
-    if (dto.useAi === false) {
-      return {}
-    }
+    const created = createRes.body as TmdlDocumentResponse
+    expect(created.id).toBeTruthy()
+    expect(created.organizationId).toBe(user.organizationId)
+    expect(created.name).toBe('ACTIVE_CUSTOMER_MONTH.tmdl')
+    expect(created.tableName).toBe('ACTIVE_CUSTOMER_MONTH')
+    expect(created.rawContent).toBe(SAMPLE_RAW_TMDL)
+    expect(created.enrichedContent).toBeNull()
+    expect(created.status).toBe('RAW')
 
-    try {
-      const glossaryContext =
-        glossary.length > 0
-          ? glossary
-              .map(
-                (g) =>
-                  `- Term: "${g.term}" | Definition: "${g.definition}" | Synonyms: [${g.synonyms.join(', ')}]`,
-              )
-              .join('\n')
-          : 'No glossary terms provided.'
+    const listRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/tmdl`)
+      .set(bearer(user.accessToken))
+      .expect(200)
 
-      const prompt = [
-        'Analyze this Power BI TMDL table definition and return ONLY a valid JSON object (no markdown fences, no commentary).',
-        'JSON schema:',
-        '{',
-        '  "table": { "description": "string", "synonyms": ["string"] },',
-        '  "measures": { "<measureName>": { "description": "string", "synonyms": ["string"] } },',
-        '  "columns": { "<columnName>": { "description": "string", "synonyms": ["string"] } }',
-        '}',
-        dto.instructions ? `Additional instructions: ${dto.instructions}` : '',
-        'Organization Glossary:',
-        glossaryContext,
-        'TMDL Definition:',
-        rawContent.slice(0, 24000),
-      ]
-        .filter(Boolean)
-        .join('\n\n')
+    const items = listRes.body as TmdlDocumentResponse[]
+    expect(items).toHaveLength(1)
+    expect(items[0].id).toBe(created.id)
 
-      const result = await this.aiService.generate(orgId, actorId, {
-        provider: dto.provider,
-        model: dto.model,
-        prompt,
-        temperature: 0.1,
-        maxTokens: 2048,
+    const detailRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/tmdl/${created.id}`)
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    const detail = detailRes.body as TmdlDocumentResponse
+    expect(detail.rawContent).toBe(SAMPLE_RAW_TMDL)
+    expect(detail.enrichedContent).toBeNull()
+  })
+
+  it('enriches TMDL using glossary terms/definitions/synonyms combined with AI annotations while preserving original rawContent', async () => {
+    const user = await registerUser(ctx.app)
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/glossary`)
+      .set(bearer(user.accessToken))
+      .send({
+        term: 'ACTIVE_CUSTOMER_MONTH',
+        definition:
+          'Monthly active customer metrics. One row per customer, year, month, and YTD tier.',
+        synonyms: ['Active Customers', 'Monthly Customers', 'Customer Activity'],
       })
+      .expect(201)
 
-      const cleaned = result.output
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim()
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/glossary`)
+      .set(bearer(user.accessToken))
+      .send({
+        term: 'ANNO_COD',
+        definition: 'Calendar year of customer activity.',
+        synonyms: ['Calendar Year', 'Year', 'Fiscal Year'],
+      })
+      .expect(201)
 
-      const parsed = JSON.parse(cleaned) as AiEnrichmentPayload
-      return parsed && typeof parsed === 'object' ? parsed : {}
-    } catch {
-      return {}
-    }
-  }
+    await request(ctx.app.getHttpServer())
+      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
+      .set(bearer(user.accessToken))
+      .send({
+        provider: 'OPENAI',
+        model: 'gpt-4.1',
+        apiKey: 'sk-test-tmdl-enrichment-key',
+        isActive: true,
+      })
+      .expect(200)
 
-  private buildEnrichedTmdl(
-    rawContent: string,
-    glossary: GlossaryEntry[],
-    aiPayload: AiEnrichmentPayload,
-    enrichmentStatus: string,
-  ): string {
-    const lines = rawContent.split(/\r?\n/)
-    const output: string[] = []
+    const createdRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
+      .set(bearer(user.accessToken))
+      .send({
+        name: 'ACTIVE_CUSTOMER_MONTH.tmdl',
+        rawContent: SAMPLE_RAW_TMDL,
+      })
+      .expect(201)
 
-    type BlockKind = 'table' | 'measure' | 'column' | 'partition'
-    let currentKind: BlockKind = 'table'
-    let currentName = this.extractTableName(rawContent) ?? ''
-    let currentIndent = ''
-    let currentBlockStart = 0
+    const created = createdRes.body as TmdlDocumentResponse
 
-    const flushBlockAnnotations = (
-      kind: BlockKind,
-      name: string,
-      indent: string,
-      blockStart: number,
-    ) => {
-      if (kind === 'partition') {
-        return
-      }
-
-      const glossaryMatch = this.findGlossaryMatch(name, glossary)
-      const aiData =
-        kind === 'table'
-          ? aiPayload.table
-          : kind === 'measure'
-            ? aiPayload.measures?.[name]
-            : aiPayload.columns?.[name]
-
-      const description =
-        glossaryMatch?.definition || aiData?.description?.trim() || ''
-
-      const combinedSynonyms = Array.from(
-        new Set(
-          [
-            ...(glossaryMatch?.synonyms ?? []),
-            ...(glossaryMatch ? [glossaryMatch.term] : []),
-            ...(Array.isArray(aiData?.synonyms) ? aiData.synonyms : []),
-          ]
-            .map((s) => s.trim())
-            .filter(Boolean),
-        ),
-      )
-
-      const blockText = output.slice(blockStart).join('\n')
-      const annotationIndent = indent ? `${indent}\t` : '\t'
-
-      if (description && !/annotation\s+Description\s*=/i.test(blockText)) {
-        output.push(
-          `${annotationIndent}annotation Description = "${this.escapeTmdlString(description)}"`,
-        )
-      }
-
-      if (
-        combinedSynonyms.length > 0 &&
-        !/annotation\s+Synonyms\s*=/i.test(blockText)
-      ) {
-        output.push(
-          `${annotationIndent}annotation Synonyms = "${this.escapeTmdlString(combinedSynonyms.join(', '))}"`,
-        )
-      }
-
-      if (!/annotation\s+EnrichmentStatus\s*=/i.test(blockText)) {
-        output.push(
-          `${annotationIndent}annotation EnrichmentStatus = "${this.escapeTmdlString(enrichmentStatus)}"`,
-        )
-      }
-    }
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-      const indentMatch = line.match(/^(\s*)/)
-      const indent = indentMatch?.[1] ?? ''
-
-      const measureMatch = trimmed.match(/^measure\s+('[^']+'|\S+)/i)
-      const columnMatch = trimmed.match(/^column\s+('[^']+'|\S+)/i)
-      const partitionMatch = trimmed.match(/^partition\s+('[^']+'|\S+)/i)
-      const tableMatch = trimmed.match(/^table\s+('[^']+'|\S+)/i)
-
-      if (measureMatch || columnMatch || partitionMatch || tableMatch) {
-        if (output.length > 0) {
-          flushBlockAnnotations(
-            currentKind,
-            currentName,
-            currentIndent,
-            currentBlockStart,
-          )
-        }
-
-        currentBlockStart = output.length
-
-        if (measureMatch) {
-          currentKind = 'measure'
-          currentName = this.unquoteIdentifier(measureMatch[1])
-          currentIndent = indent
-        } else if (columnMatch) {
-          currentKind = 'column'
-          currentName = this.unquoteIdentifier(columnMatch[1])
-          currentIndent = indent
-        } else if (partitionMatch) {
-          currentKind = 'partition'
-          currentName = this.unquoteIdentifier(partitionMatch[1])
-          currentIndent = indent
-        } else if (tableMatch) {
-          currentKind = 'table'
-          currentName = this.unquoteIdentifier(tableMatch[1])
-          currentIndent = indent
-        }
-      }
-
-      output.push(line)
-    }
-
-    flushBlockAnnotations(
-      currentKind,
-      currentName,
-      currentIndent,
-      currentBlockStart,
-    )
-
-    return output.join('\n')
-  }
-
-  async list(orgId: string) {
-    await this.ensureOrganization(orgId)
-
-    return this.prisma.tmdlDocument.findMany({
-      where: { organizationId: orgId },
-      orderBy: { updatedAt: 'desc' },
-    })
-  }
-
-  async getById(orgId: string, id: string) {
-    await this.ensureOrganization(orgId)
-
-    const doc = await this.prisma.tmdlDocument.findFirst({
-      where: { id, organizationId: orgId },
-    })
-
-    if (!doc) {
-      throw new NotFoundException('TMDL document not found.')
-    }
-
-    return doc
-  }
-
-  async create(orgId: string, actorId: string, dto: CreateTmdlDto) {
-    await this.ensureOrganization(orgId)
-
-    const name = dto.name.trim()
-    const rawContent = dto.rawContent.trim()
-    if (!name || !rawContent) {
-      throw new BadRequestException('Name and rawContent are required.')
-    }
-
-    const existing = await this.prisma.tmdlDocument.findUnique({
-      where: {
-        organizationId_name: {
-          organizationId: orgId,
-          name,
+    const aiJsonResponse = JSON.stringify({
+      table: {
+        description: 'AI fallback table description.',
+        synonyms: ['AI Customer Table'],
+      },
+      measures: {
+        '__superprova Hi ticket': {
+          description: 'Technical test measure for receipt total.',
+          synonyms: ['scontrino', 'receipt'],
+        },
+      },
+      columns: {
+        ANNO_COD: {
+          description: 'AI year description.',
+          synonyms: ['Annual Period'],
+        },
+        TIER_YTD_COD: {
+          description: 'Year-to-date customer loyalty tier.',
+          synonyms: ['Customer Tier', 'YTDTier'],
         },
       },
     })
 
-    if (existing) {
-      throw new BadRequestException(
-        `A TMDL document named "${name}" already exists in this organization.`,
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: aiJsonResponse } }],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    )
+
+    const enrichRes = await request(ctx.app.getHttpServer())
+      .post(
+        `/api/v1/organizations/${user.organizationId}/tmdl/${created.id}/enrich`,
       )
-    }
+      .set(bearer(user.accessToken))
+      .send({
+        useAi: true,
+        enrichmentStatus: 'Draft - pending client validation',
+      })
+      .expect(201)
 
-    const tableName = this.extractTableName(rawContent)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
 
-    const created = await this.prisma.tmdlDocument.create({
-      data: {
-        organizationId: orgId,
-        semanticModelId: dto.semanticModelId ?? null,
-        name,
-        tableName,
-        rawContent,
-        enrichedContent: null,
-        status: 'RAW',
-      },
-    })
+    const enriched = enrichRes.body as TmdlDocumentResponse
+    expect(enriched.status).toBe('ENRICHED')
+    expect(enriched.rawContent).toBe(SAMPLE_RAW_TMDL)
+    expect(enriched.enrichedContent).toBeTruthy()
 
-    await this.audit.record({
-      organizationId: orgId,
-      actorId,
-      action: 'tmdl.create',
-      entity: 'tmdl_document',
-      entityId: created.id,
-      metadata: {
-        name: created.name,
-        tableName: created.tableName,
-      },
-    })
+    const tmdlText = enriched.enrichedContent!
+    expect(tmdlText).toContain(
+      'annotation Description = "Monthly active customer metrics. One row per customer, year, month, and YTD tier."',
+    )
+    expect(tmdlText).toContain(
+      'annotation Description = "Calendar year of customer activity."',
+    )
+    expect(tmdlText).toContain(
+      'annotation Description = "Technical test measure for receipt total."',
+    )
+    expect(tmdlText).toContain(
+      'annotation Description = "Year-to-date customer loyalty tier."',
+    )
+    expect(tmdlText).toContain('Active Customers')
+    expect(tmdlText).toContain('Annual Period')
+    expect(tmdlText).toContain('YTDTier')
+    expect(tmdlText).toContain(
+      'annotation EnrichmentStatus = "Draft - pending client validation"',
+    )
+  })
 
-    return created
-  }
+  it('supports glossary-only enrichment when useAi is false, plus update and delete with audit logs', async () => {
+    const user = await registerUser(ctx.app)
 
-  async update(
-    orgId: string,
-    id: string,
-    actorId: string,
-    dto: UpdateTmdlDto,
-  ) {
-    const existing = await this.getById(orgId, id)
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/glossary`)
+      .set(bearer(user.accessToken))
+      .send({
+        term: 'TIER_YTD_COD',
+        definition: 'Year-to-date customer tier from glossary.',
+        synonyms: ['Loyalty Tier', 'YTD Segment'],
+      })
+      .expect(201)
 
-    const nextName = dto.name ? dto.name.trim() : existing.name
-    const nextRawContent = dto.rawContent
-      ? dto.rawContent.trim()
-      : existing.rawContent
+    const createRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
+      .set(bearer(user.accessToken))
+      .send({
+        name: 'tier_table.tmdl',
+        rawContent: SAMPLE_RAW_TMDL,
+      })
+      .expect(201)
 
-    if (!nextName || !nextRawContent) {
-      throw new BadRequestException('Name and rawContent cannot be empty.')
-    }
+    const doc = createRes.body as TmdlDocumentResponse
 
-    const updated = await this.prisma.tmdlDocument.update({
-      where: { id: existing.id },
-      data: {
-        name: nextName,
-        rawContent: nextRawContent,
-        tableName: this.extractTableName(nextRawContent),
-        semanticModelId:
-          dto.semanticModelId !== undefined
-            ? dto.semanticModelId
-            : existing.semanticModelId,
-      },
-    })
+    const enrichRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}/enrich`)
+      .set(bearer(user.accessToken))
+      .send({ useAi: false })
+      .expect(201)
 
-    await this.audit.record({
-      organizationId: orgId,
-      actorId,
-      action: 'tmdl.update',
-      entity: 'tmdl_document',
-      entityId: updated.id,
-      metadata: {
-        name: updated.name,
-        tableName: updated.tableName,
-      },
-    })
+    const enriched = enrichRes.body as TmdlDocumentResponse
+    expect(enriched.enrichedContent).toContain(
+      'annotation Description = "Year-to-date customer tier from glossary."',
+    )
+    expect(enriched.enrichedContent).toContain('Loyalty Tier')
 
-    return updated
-  }
+    const patchRes = await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}`)
+      .set(bearer(user.accessToken))
+      .send({ name: 'tier_table_v2.tmdl' })
+      .expect(200)
 
-  async enrich(
-    orgId: string,
-    id: string,
-    actorId: string,
-    dto: EnrichTmdlDto,
-  ) {
-    const doc = await this.getById(orgId, id)
-    const glossary = await this.loadGlossaryEntries(orgId)
-    const aiPayload = await this.generateAiEnrichment(
-      orgId,
-      actorId,
-      doc.rawContent,
-      glossary,
-      dto,
+    expect((patchRes.body as TmdlDocumentResponse).name).toBe(
+      'tier_table_v2.tmdl',
     )
 
-    const enrichmentStatus =
-      dto.enrichmentStatus?.trim() || 'Enriched - AI + Glossary'
+    await request(ctx.app.getHttpServer())
+      .delete(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}`)
+      .set(bearer(user.accessToken))
+      .expect(204)
 
-    const enrichedContent = this.buildEnrichedTmdl(
-      doc.rawContent,
-      glossary,
-      aiPayload,
-      enrichmentStatus,
-    )
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}`)
+      .set(bearer(user.accessToken))
+      .expect(404)
 
-    const updated = await this.prisma.tmdlDocument.update({
-      where: { id: doc.id },
-      data: {
-        enrichedContent,
-        status: 'ENRICHED',
+    const auditLogs = await ctx.prisma.auditLog.findMany({
+      where: {
+        organizationId: user.organizationId,
+        entity: 'tmdl_document',
       },
+      orderBy: { createdAt: 'asc' },
     })
 
-    await this.audit.record({
-      organizationId: orgId,
-      actorId,
-      action: 'tmdl.enrich',
-      entity: 'tmdl_document',
-      entityId: updated.id,
-      metadata: {
-        name: updated.name,
-        tableName: updated.tableName,
-        glossaryTermsCount: glossary.length,
-        useAi: dto.useAi !== false,
-      },
-    })
+    const actions = auditLogs.map((entry) => entry.action)
+    expect(actions).toEqual([
+      'tmdl.create',
+      'tmdl.enrich',
+      'tmdl.update',
+      'tmdl.delete',
+    ])
+  })
 
-    return updated
-  }
+  it('isolates TMDL documents across organizations and rejects invalid or unauthenticated requests', async () => {
+    const alice = await registerUser(ctx.app, { email: 'alice@tmdl.test' })
+    const bob = await registerUser(ctx.app, { email: 'bob@tmdl.test' })
 
-  async remove(orgId: string, id: string, actorId: string) {
-    const existing = await this.getById(orgId, id)
+    const createRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${alice.organizationId}/tmdl`)
+      .set(bearer(alice.accessToken))
+      .send({
+        name: 'alice_table.tmdl',
+        rawContent: SAMPLE_RAW_TMDL,
+      })
+      .expect(201)
 
-    await this.prisma.tmdlDocument.delete({
-      where: { id: existing.id },
-    })
+    const aliceDoc = createRes.body as TmdlDocumentResponse
 
-    await this.audit.record({
-      organizationId: orgId,
-      actorId,
-      action: 'tmdl.delete',
-      entity: 'tmdl_document',
-      entityId: existing.id,
-      metadata: {
-        name: existing.name,
-      },
-    })
-  }
-}
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${alice.organizationId}/tmdl`)
+      .set(bearer(alice.accessToken))
+      .send({
+        name: 'alice_table.tmdl',
+        rawContent: SAMPLE_RAW_TMDL,
+      })
+      .expect(400)
+
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${alice.organizationId}/tmdl/${aliceDoc.id}`)
+      .set(bearer(bob.accessToken))
+      .expect(403)
+
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${alice.organizationId}/tmdl`)
+      .expect(401)
+  })
+})
