@@ -16,8 +16,10 @@ import { GlossaryModule } from './glossary/glossary.module';
 import { HealthModule } from './health/health.module';
 import { FabricModule } from './fabric/fabric.module';
 import { MembersModule } from './members/members.module';
-import {CompanyModule} from "./company/company.module";
-import {AiModule} from "./ai/ai.module";
+import { CompanyModule } from "./company/company.module";
+import { AiModule } from "./ai/ai.module";
+
+
 
 @Module({
   imports: [

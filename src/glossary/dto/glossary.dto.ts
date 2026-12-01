@@ -1,9 +1,69 @@
-import { PartialType } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
+import {
+  IsArray,
+  IsOptional,
+  IsString,
+  MaxLength,
+  MinLength,
+} from 'class-validator'
 
 export class CreateGlossaryTermDto {
-  @IsString() @MinLength(1) @MaxLength(200) term: string;
-  @IsString() @MinLength(1) @MaxLength(4000) definition: string;
-  @IsOptional() @IsArray() @ArrayMaxSize(50) @IsString({ each: true }) synonyms?: string[];
+  @ApiProperty({
+    description: 'Business or semantic glossary term.',
+    example: 'ACTIVE_CUSTOMER_MONTH',
+  })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  term!: string
+
+  @ApiProperty({
+    description: 'Clear business definition of the term.',
+    example:
+      'Monthly active customer metrics with at least one purchase during the month.',
+  })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(4000)
+  definition!: string
+
+  @ApiPropertyOptional({
+    description: 'Synonyms or alternative business names for this term.',
+    example: ['Active Customers', 'Monthly Customers', 'Customer Activity'],
+    default: [],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(160, { each: true })
+  synonyms?: string[]
 }
-export class UpdateGlossaryTermDto extends PartialType(CreateGlossaryTermDto) {}
+
+export class UpdateGlossaryTermDto {
+  @ApiPropertyOptional({
+    description: 'Updated glossary term.',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  term?: string
+
+  @ApiPropertyOptional({
+    description: 'Updated business definition.',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(4000)
+  definition?: string
+
+  @ApiPropertyOptional({
+    description: 'Updated synonyms list.',
+  })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @MaxLength(160, { each: true })
+  synonyms?: string[]
+}
