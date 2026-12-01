@@ -10,7 +10,7 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common'
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger'
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger'
 import {
   AuthUser,
   CurrentUser,
@@ -18,10 +18,7 @@ import {
 import { Roles } from '../common/decorators/roles.decorator'
 import { OrgAccessGuard } from '../common/guards/org-access.guard'
 import { Role } from '../generated/prisma/enums'
-import {
-  CreateGlossaryTermDto,
-  UpdateGlossaryTermDto,
-} from './dto/glossary.dto'
+import { CreateGlossaryTermDto, UpdateGlossaryTermDto } from './dto/glossary.dto'
 import { GlossaryService } from './glossary.service'
 
 @ApiTags('glossary')
@@ -29,43 +26,67 @@ import { GlossaryService } from './glossary.service'
 @Controller('organizations/:orgId/glossary')
 @UseGuards(OrgAccessGuard)
 export class GlossaryController {
-  constructor(private readonly svc: GlossaryService) {}
+  constructor(private readonly glossaryService: GlossaryService) {}
 
   @Get()
   @Roles(Role.VIEWER)
+  @ApiOperation({
+    summary: 'List glossary terms, definitions, and synonyms for the organization',
+  })
   list(@Param('orgId', ParseUUIDPipe) orgId: string) {
-    return this.svc.list(orgId)
+    return this.glossaryService.list(orgId)
+  }
+
+  @Get(':id')
+  @Roles(Role.VIEWER)
+  @ApiOperation({
+    summary: 'Get a single glossary term by ID',
+  })
+  getById(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.glossaryService.getById(orgId, id)
   }
 
   @Post()
   @Roles(Role.EDITOR)
+  @ApiOperation({
+    summary: 'Create a glossary term with definition and synonyms',
+  })
   create(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @CurrentUser() user: AuthUser,
     @Body() dto: CreateGlossaryTermDto,
   ) {
-    return this.svc.create(orgId, user.sub, dto)
+    return this.glossaryService.create(orgId, user.sub, dto)
   }
 
   @Patch(':id')
   @Roles(Role.EDITOR)
+  @ApiOperation({
+    summary: 'Update a glossary term, definition, or synonyms',
+  })
   update(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthUser,
     @Body() dto: UpdateGlossaryTermDto,
   ) {
-    return this.svc.update(orgId, user.sub, id, dto)
+    return this.glossaryService.update(orgId, id, user.sub, dto)
   }
 
   @Delete(':id')
   @HttpCode(204)
   @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary: 'Delete a glossary term',
+  })
   remove(
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: AuthUser,
   ) {
-    return this.svc.remove(orgId, user.sub, id)
+    return this.glossaryService.remove(orgId, id, user.sub)
   }
 }
