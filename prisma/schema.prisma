@@ -45,6 +45,7 @@ model Organization {
 
   companyProfile CompanyProfile?
   aiConfigs      AiProviderConfig[]
+  tmdlDocuments  TmdlDocument[]
   memberships    Membership[]
   semanticModels SemanticModel[]
   measures       Measure[]
@@ -93,6 +94,26 @@ model AiProviderConfig {
   @@map("ai_provider_configs")
 }
 
+model TmdlDocument {
+  id              String   @id @default(uuid(7))
+  organizationId  String
+  semanticModelId String?
+  name            String
+  tableName       String?
+  rawContent      String
+  enrichedContent String?
+  status          String   @default("RAW")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  semanticModel SemanticModel? @relation(fields: [semanticModelId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, name])
+  @@index([organizationId, updatedAt])
+  @@map("tmdl_documents")
+}
+
 model User {
   id           String   @id @default(uuid(7))
   email        String   @unique
@@ -135,8 +156,9 @@ model SemanticModel {
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  measures     Measure[]
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  measures      Measure[]
+  tmdlDocuments TmdlDocument[]
 
   @@unique([organizationId, name])
   @@index([organizationId, status])

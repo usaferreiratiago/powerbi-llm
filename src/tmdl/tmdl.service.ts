@@ -43,17 +43,18 @@ export class TmdlService {
 
   private unquoteIdentifier(token: string): string {
     const trimmed = token.trim()
-    if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    if (
+      trimmed.startsWith("'") &&
+      trimmed.endsWith("'") &&
+      trimmed.length >= 2
+    ) {
       return trimmed.slice(1, -1).replace(/''/g, "'").trim()
     }
     return trimmed
   }
 
   private escapeTmdlString(value: string): string {
-    return value
-      .replace(/\r?\n/g, ' ')
-      .replace(/"/g, '\\"')
-      .trim()
+    return value.replace(/\r?\n/g, ' ').replace(/"/g, '\\"').trim()
   }
 
   private async ensureOrganization(orgId: string) {
@@ -92,7 +93,10 @@ export class TmdlService {
     targetName: string,
     glossary: GlossaryEntry[],
   ): GlossaryEntry | undefined {
-    const normalizedTarget = targetName.toLowerCase().replace(/[_\s-]+/g, ' ').trim()
+    const normalizedTarget = targetName
+      .toLowerCase()
+      .replace(/[_\s-]+/g, ' ')
+      .trim()
     if (!normalizedTarget) {
       return undefined
     }
@@ -107,7 +111,10 @@ export class TmdlService {
       }
 
       return entry.synonyms.some((syn) => {
-        const normalizedSyn = syn.toLowerCase().replace(/[_\s-]+/g, ' ').trim()
+        const normalizedSyn = syn
+          .toLowerCase()
+          .replace(/[_\s-]+/g, ' ')
+          .trim()
         return normalizedSyn === normalizedTarget
       })
     })
@@ -169,7 +176,6 @@ export class TmdlService {
       const parsed = JSON.parse(cleaned) as AiEnrichmentPayload
       return parsed && typeof parsed === 'object' ? parsed : {}
     } catch {
-      // Fall back gracefully to glossary-only enrichment when AI is unconfigured or returns non-JSON
       return {}
     }
   }
@@ -223,7 +229,10 @@ export class TmdlService {
       const existingBlockText = output.join('\n')
       const annotationIndent = indent ? `${indent}\t` : '\t'
 
-      if (description && !/annotation\s+Description\s*=/i.test(existingBlockText)) {
+      if (
+        description &&
+        !/annotation\s+Description\s*=/i.test(existingBlockText)
+      ) {
         output.push(
           `${annotationIndent}annotation Description = "${this.escapeTmdlString(description)}"`,
         )
@@ -256,7 +265,7 @@ export class TmdlService {
       const tableMatch = trimmed.match(/^table\s+('[^']+'|\S+)/i)
 
       if (measureMatch || columnMatch || partitionMatch || tableMatch) {
-        if (output.length > 0 && currentKind !== 'other') {
+        if (output.length > 0) {
           flushBlockAnnotations(currentKind, currentName, currentIndent)
         }
 
@@ -282,9 +291,7 @@ export class TmdlService {
       output.push(line)
     }
 
-    if (currentKind !== 'other') {
-      flushBlockAnnotations(currentKind, currentName, currentIndent)
-    }
+    flushBlockAnnotations(currentKind, currentName, currentIndent)
 
     return output.join('\n')
   }
