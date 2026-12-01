@@ -36,6 +36,7 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  companyProfile CompanyProfile?
   memberships    Membership[]
   semanticModels SemanticModel[]
   measures       Measure[]
@@ -43,6 +44,24 @@ model Organization {
   auditLogs      AuditLog[]
 
   @@map("organizations")
+}
+
+model CompanyProfile {
+  id             String   @id @default(uuid(7))
+  organizationId String   @unique
+  name           String
+  logoUrl        String?
+  legalName      String?
+  website        String?
+  industry       String?
+  taxId          String?
+  description    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("company_profiles")
 }
 
 model User {
@@ -123,7 +142,7 @@ model GlossaryTerm {
   definition     String
   synonyms       Json     @default("[]")
   createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  updatedAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
