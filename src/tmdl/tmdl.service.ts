@@ -189,17 +189,19 @@ export class TmdlService {
     const lines = rawContent.split(/\r?\n/)
     const output: string[] = []
 
-    type BlockKind = 'table' | 'measure' | 'column' | 'partition' | 'other'
+    type BlockKind = 'table' | 'measure' | 'column' | 'partition'
     let currentKind: BlockKind = 'table'
     let currentName = this.extractTableName(rawContent) ?? ''
     let currentIndent = ''
+    let blockStartIndex = 0
 
     const flushBlockAnnotations = (
       kind: BlockKind,
       name: string,
       indent: string,
+      startIdx: number,
     ) => {
-      if (kind !== 'table' && kind !== 'measure' && kind !== 'column') {
+      if (kind === 'partition') {
         return
       }
 
@@ -226,12 +228,12 @@ export class TmdlService {
         ),
       )
 
-      const existingBlockText = output.join('\n')
+      const currentBlockText = output.slice(startIdx).join('\n')
       const annotationIndent = indent ? `${indent}\t` : '\t'
 
       if (
         description &&
-        !/annotation\s+Description\s*=/i.test(existingBlockText)
+        !/annotation\s+Description\s*=/i.test(currentBlockText)
       ) {
         output.push(
           `${annotationIndent}annotation Description = "${this.escapeTmdlString(description)}"`,
@@ -240,14 +242,14 @@ export class TmdlService {
 
       if (
         combinedSynonyms.length > 0 &&
-        !/annotation\s+Synonyms\s*=/i.test(existingBlockText)
+        !/annotation\s+Synonyms\s*=/i.test(currentBlockText)
       ) {
         output.push(
           `${annotationIndent}annotation Synonyms = "${this.escapeTmdlString(combinedSynonyms.join(', '))}"`,
         )
       }
 
-      if (!/annotation\s+EnrichmentStatus\s*=/i.test(existingBlockText)) {
+      if (!/annotation\s+EnrichmentStatus\s*=/i.test(currentBlockText)) {
         output.push(
           `${annotationIndent}annotation EnrichmentStatus = "${this.escapeTmdlString(enrichmentStatus)}"`,
         )
@@ -266,8 +268,15 @@ export class TmdlService {
 
       if (measureMatch || columnMatch || partitionMatch || tableMatch) {
         if (output.length > 0) {
-          flushBlockAnnotations(currentKind, currentName, currentIndent)
+          flushBlockAnnotations(
+            currentKind,
+            currentName,
+            currentIndent,
+            blockStartIndex,
+          )
         }
+
+        blockStartIndex = output.length
 
         if (measureMatch) {
           currentKind = 'measure'
@@ -291,7 +300,12 @@ export class TmdlService {
       output.push(line)
     }
 
-    flushBlockAnnotations(currentKind, currentName, currentIndent)
+    flushBlockAnnotations(
+      currentKind,
+      currentName,
+      currentIndent,
+      blockStartIndex,
+    )
 
     return output.join('\n')
   }
