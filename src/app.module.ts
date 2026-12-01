@@ -17,6 +17,7 @@ import { HealthModule } from './health/health.module';
 import { FabricModule } from './fabric/fabric.module';
 import { MembersModule } from './members/members.module';
 import {CompanyModule} from "./company/company.module";
+import {AiModule} from "./ai/ai.module";
 
 @Module({
   imports: [
@@ -43,6 +44,7 @@ import {CompanyModule} from "./company/company.module";
     FabricModule,
     MembersModule,
     CompanyModule,
+    AiModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
