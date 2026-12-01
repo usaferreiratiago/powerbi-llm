@@ -110,12 +110,12 @@ describe('Audit logs (e2e)', () => {
     expect(body.total).toBe(0)
   })
 
-  it('rejects non-UUID organization identifiers with 400', async () => {
+  it('rejects access to an unknown or non-member organization identifier with 403', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
       .get('/api/v1/organizations/not-a-valid-uuid/audit-logs')
       .set(bearer(user.accessToken))
-      .expect(400)
+      .expect(403)
   })
 })
