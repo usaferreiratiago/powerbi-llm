@@ -20,6 +20,7 @@ import { CompanyModule } from "./company/company.module";
 import { AiModule } from "./ai/ai.module";
 import { TmdlModule } from "./tmdl/tmdl.module";
 import { DashboardModule } from './dashbaord/dashboard.module';
+import { ChatModule } from './chat/chat.module';
 
 
 
@@ -51,6 +52,7 @@ import { DashboardModule } from './dashbaord/dashboard.module';
     AiModule,
     TmdlModule,
     DashboardModule,
+    ChatModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
