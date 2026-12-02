@@ -19,6 +19,7 @@ import { MembersModule } from './members/members.module';
 import { CompanyModule } from "./company/company.module";
 import { AiModule } from "./ai/ai.module";
 import { TmdlModule } from "./tmdl/tmdl.module";
+import { DashboardModule } from './dashbaord/dashboard.module';
 
 
 
@@ -49,6 +50,7 @@ import { TmdlModule } from "./tmdl/tmdl.module";
     CompanyModule,
     AiModule,
     TmdlModule,
+    DashboardModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

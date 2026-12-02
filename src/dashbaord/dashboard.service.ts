@@ -1,0 +1,517 @@
+import { Injectable, NotFoundException } from '@nestjs/common'
+import { AuditService } from '../audit/audit.service'
+import { PrismaService } from '../prisma/prisma.service'
+import {
+  DASHBOARD_PAGE_VALUES,
+  DashboardQueryDto,
+  ExportDashboardPbipDto,
+} from './dto/dashboard.dto'
+
+export type TmdlObjectMetric = {
+  documentId: string
+  documentName: string
+  documentStatus: string
+  tableName: string
+  kind: 'table' | 'measure' | 'column'
+  name: string
+  hasDescription: boolean
+  hasSynonyms: boolean
+  hasEnrichmentStatus: boolean
+  completenessScore: number
+}
+
+export type DashboardSummaryResponse = {
+  organizationId: string
+  generatedAtUtc: string
+  filters: {
+    semanticModelId: string | null
+    status: string
+    weights: {
+      completeness: number
+      manualReview: number
+      readiness: number
+    }
+  }
+  counts: {
+    documents: number
+    enrichedDocuments: number
+    rawDocuments: number
+    glossaryTerms: number
+    totalObjects: number
+    tables: number
+    measures: number
+    columns: number
+    objectsWithDescription: number
+    objectsWithSynonyms: number
+  }
+  kpis: {
+    completenessPct: number
+    manualReviewPct: number
+    readinessPct: number
+    mcpReadyPct: number
+    maturityStage: 'Initial' | 'Developing' | 'Advanced' | 'MCP Ready'
+  }
+  byDocument: Array<{
+    id: string
+    name: string
+    tableName: string | null
+    status: string
+    objectCount: number
+    avgCompletenessPct: number
+    updatedAt: Date
+  }>
+  objects?: TmdlObjectMetric[]
+}
+
+export type GeneratedPbipBundle = {
+  projectName: string
+  files: Record<string, string>
+  summary: DashboardSummaryResponse
+}
+
+@Injectable()
+export class DashboardService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  private async ensureOrganization(orgId: string) {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: orgId },
+      select: { id: true },
+    })
+
+    if (!org) {
+      throw new NotFoundException('Organization not found.')
+    }
+  }
+
+  private resolveWeights(dto?: {
+    completenessWeight?: number
+    manualReviewWeight?: number
+    readinessWeight?: number
+  }) {
+    const c = dto?.completenessWeight ?? 0.35
+    const m = dto?.manualReviewWeight ?? 0.35
+    const r = dto?.readinessWeight ?? 0.3
+    const sum = c + m + r
+
+    if (sum <= 0) {
+      return { completeness: 0.35, manualReview: 0.35, readiness: 0.3 }
+    }
+
+    return {
+      completeness: Number((c / sum).toFixed(4)),
+      manualReview: Number((m / sum).toFixed(4)),
+      readiness: Number((r / sum).toFixed(4)),
+    }
+  }
+
+  private unquoteIdentifier(token: string): string {
+    const trimmed = token.trim()
+    if (
+      trimmed.startsWith("'") &&
+      trimmed.endsWith("'") &&
+      trimmed.length >= 2
+    ) {
+      return trimmed.slice(1, -1).replace(/''/g, "'").trim()
+    }
+    return trimmed
+  }
+
+  private parseTmdlObjects(doc: {
+    id: string
+    name: string
+    tableName: string | null
+    status: string
+    rawContent: string
+    enrichedContent: string | null
+  }): TmdlObjectMetric[] {
+    const content = doc.enrichedContent || doc.rawContent || ''
+    const lines = content.split(/\r?\n/)
+    const fallbackTable = doc.tableName || doc.name.replace(/\.tmdl$/i, '')
+
+    const items: TmdlObjectMetric[] = []
+    let currentTable = fallbackTable
+    let current: TmdlObjectMetric | null = null
+
+    const finalize = () => {
+      if (!current) return
+      const checks = [
+        current.hasDescription,
+        current.hasSynonyms,
+        current.hasEnrichmentStatus,
+      ]
+      current.completenessScore = Number(
+        ((checks.filter(Boolean).length / checks.length) * 100).toFixed(2),
+      )
+      items.push(current)
+      current = null
+    }
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+
+      const tableMatch = trimmed.match(/^table\s+('(?:''|[^'])+'|\S+)/i)
+      const measureMatch = trimmed.match(/^measure\s+('(?:''|[^'])+'|\S+)/i)
+      const columnMatch = trimmed.match(/^column\s+('(?:''|[^'])+'|\S+)/i)
+      const partitionMatch = trimmed.match(/^partition\s+('(?:''|[^'])+'|\S+)/i)
+
+      if (tableMatch) {
+        finalize()
+        currentTable = this.unquoteIdentifier(tableMatch[1])
+        current = {
+          documentId: doc.id,
+          documentName: doc.name,
+          documentStatus: doc.status,
+          tableName: currentTable,
+          kind: 'table',
+          name: currentTable,
+          hasDescription: false,
+          hasSynonyms: false,
+          hasEnrichmentStatus: false,
+          completenessScore: 0,
+        }
+        continue
+      }
+
+      if (measureMatch) {
+        finalize()
+        current = {
+          documentId: doc.id,
+          documentName: doc.name,
+          documentStatus: doc.status,
+          tableName: currentTable,
+          kind: 'measure',
+          name: this.unquoteIdentifier(measureMatch[1]),
+          hasDescription: false,
+          hasSynonyms: false,
+          hasEnrichmentStatus: false,
+          completenessScore: 0,
+        }
+        continue
+      }
+
+      if (columnMatch) {
+        finalize()
+        current = {
+          documentId: doc.id,
+          documentName: doc.name,
+          documentStatus: doc.status,
+          tableName: currentTable,
+          kind: 'column',
+          name: this.unquoteIdentifier(columnMatch[1]),
+          hasDescription: false,
+          hasSynonyms: false,
+          hasEnrichmentStatus: false,
+          completenessScore: 0,
+        }
+        continue
+      }
+
+      if (partitionMatch) {
+        finalize()
+        continue
+      }
+
+      if (current) {
+        if (/^annotation\s+['"]?Description['"]?\s*=/i.test(trimmed)) {
+          current.hasDescription = true
+        } else if (/^annotation\s+['"]?Synonyms['"]?\s*=/i.test(trimmed)) {
+          current.hasSynonyms = true
+        } else if (
+          /^annotation\s+['"]?EnrichmentStatus['"]?\s*=/i.test(trimmed)
+        ) {
+          current.hasEnrichmentStatus = true
+        }
+      }
+    }
+
+    finalize()
+    return items
+  }
+
+  private getMaturityStage(
+    score: number,
+  ): 'Initial' | 'Developing' | 'Advanced' | 'MCP Ready' {
+    if (score < 40) return 'Initial'
+    if (score < 70) return 'Developing'
+    if (score < 90) return 'Advanced'
+    return 'MCP Ready'
+  }
+
+  async getSummary(
+    orgId: string,
+    query: DashboardQueryDto = {},
+  ): Promise<DashboardSummaryResponse> {
+    await this.ensureOrganization(orgId)
+
+    const whereClause: {
+      organizationId: string
+      semanticModelId?: string
+      status?: string
+    } = {
+      organizationId: orgId,
+    }
+
+    if (query.semanticModelId?.trim()) {
+      whereClause.semanticModelId = query.semanticModelId.trim()
+    }
+
+    if (query.status && query.status !== 'all') {
+      whereClause.status = query.status
+    }
+
+    const [docs, glossaryCount] = await Promise.all([
+      this.prisma.tmdlDocument.findMany({
+        where: whereClause,
+        orderBy: { updatedAt: 'desc' },
+      }),
+      this.prisma.glossaryTerm.count({
+        where: { organizationId: orgId },
+      }),
+    ])
+
+    const weights = this.resolveWeights(query)
+    const allObjects: TmdlObjectMetric[] = []
+    const byDocument: DashboardSummaryResponse['byDocument'] = []
+
+    for (const doc of docs) {
+      const docObjects = this.parseTmdlObjects(doc)
+      allObjects.push(...docObjects)
+
+      const avgDocScore =
+        docObjects.length > 0
+          ? Number(
+              (
+                docObjects.reduce((acc, o) => acc + o.completenessScore, 0) /
+                docObjects.length
+              ).toFixed(2),
+            )
+          : 0
+
+      byDocument.push({
+        id: doc.id,
+        name: doc.name,
+        tableName: doc.tableName,
+        status: doc.status,
+        objectCount: docObjects.length,
+        avgCompletenessPct: avgDocScore,
+        updatedAt: doc.updatedAt,
+      })
+    }
+
+    const totalObjects = allObjects.length
+    const tablesCount = allObjects.filter((o) => o.kind === 'table').length
+    const measuresCount = allObjects.filter((o) => o.kind === 'measure').length
+    const columnsCount = allObjects.filter((o) => o.kind === 'column').length
+
+    const describedCount = allObjects.filter((o) => o.hasDescription).length
+    const synonymsCount = allObjects.filter((o) => o.hasSynonyms).length
+
+    const completenessPct =
+      totalObjects > 0
+        ? Number(((describedCount / totalObjects) * 100).toFixed(2))
+        : 0
+
+    const manualReviewPct = 0
+
+    const readinessPct =
+      totalObjects > 0
+        ? Number(
+            (
+              allObjects.reduce((acc, o) => acc + o.completenessScore, 0) /
+              totalObjects
+            ).toFixed(2),
+          )
+        : 0
+
+    const mcpReadyPct = Number(
+      (
+        completenessPct * weights.completeness +
+        manualReviewPct * weights.manualReview +
+        readinessPct * weights.readiness
+      ).toFixed(2),
+    )
+
+    const response: DashboardSummaryResponse = {
+      organizationId: orgId,
+      generatedAtUtc: new Date().toISOString(),
+      filters: {
+        semanticModelId: query.semanticModelId?.trim() || null,
+        status: query.status || 'all',
+        weights,
+      },
+      counts: {
+        documents: docs.length,
+        enrichedDocuments: docs.filter((d) => d.status === 'ENRICHED').length,
+        rawDocuments: docs.filter((d) => d.status === 'RAW').length,
+        glossaryTerms: glossaryCount,
+        totalObjects,
+        tables: tablesCount,
+        measures: measuresCount,
+        columns: columnsCount,
+        objectsWithDescription: describedCount,
+        objectsWithSynonyms: synonymsCount,
+      },
+      kpis: {
+        completenessPct,
+        manualReviewPct,
+        readinessPct,
+        mcpReadyPct,
+        maturityStage: this.getMaturityStage(mcpReadyPct),
+      },
+      byDocument,
+    }
+
+    if (query.includeObjects !== false) {
+      response.objects = allObjects
+    }
+
+    return response
+  }
+
+  async generateDefaultPbip(
+    orgId: string,
+    actorId: string,
+    dto: ExportDashboardPbipDto = {},
+  ): Promise<GeneratedPbipBundle> {
+    const summary = await this.getSummary(orgId, {
+      semanticModelId: dto.semanticModelId,
+      completenessWeight: dto.completenessWeight,
+      manualReviewWeight: dto.manualReviewWeight,
+      readinessWeight: dto.readinessWeight,
+      includeObjects: true,
+    })
+
+    const rawTitle = dto.title?.trim() || 'Semantic Model Monitor'
+    const projectName =
+      rawTitle.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
+      'Semantic_Model_Monitor'
+
+    const pages =
+      Array.isArray(dto.pages) && dto.pages.length > 0
+        ? dto.pages.map((p) => p.trim()).filter(Boolean)
+        : [...DASHBOARD_PAGE_VALUES]
+
+    const files: Record<string, string> = {}
+
+    files[`${projectName}.pbip`] = JSON.stringify(
+      {
+        version: '1.0',
+        artifacts: [{ report: { path: `${projectName}.Report` } }],
+        settings: { enableAutoRecovery: true },
+      },
+      null,
+      2,
+    )
+
+    files[`${projectName}.Report/definition.pbir`] = JSON.stringify(
+      {
+        version: '4.0',
+        datasetReference: {
+          byPath: { path: `../${projectName}.SemanticModel` },
+        },
+      },
+      null,
+      2,
+    )
+
+    files[`${projectName}.Report/definition/report.json`] = JSON.stringify(
+      {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/1.1.0/schema.json',
+        title: rawTitle,
+        pages: pages.map((displayName, idx) => ({
+          name: `page_${idx + 1}`,
+          displayName,
+        })),
+        summary,
+      },
+      null,
+      2,
+    )
+
+    pages.forEach((displayName, idx) => {
+      const pageId = `page_${idx + 1}`
+      files[`${projectName}.Report/definition/pages/${pageId}/page.json`] =
+        JSON.stringify(
+          {
+            $schema:
+              'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/1.0.0/schema.json',
+            name: pageId,
+            displayName,
+            displayOption: 'FitToPage',
+            width: 1280,
+            height: 720,
+          },
+          null,
+          2,
+        )
+    })
+
+    files[`${projectName}.SemanticModel/definition.pbism`] = JSON.stringify(
+      { version: '1.0', settings: {} },
+      null,
+      2,
+    )
+
+    files[`${projectName}.SemanticModel/definition/model.tmdl`] = [
+      'model SemanticModelGovernance',
+      '\tculture: en-US',
+      '\tdefaultPowerBIDataSourceVersion: powerBI_V3',
+      '',
+      'table GovernanceMetrics',
+      '\tlineageTag: 9f4f20c4-4d89-4c5c-9c8b-7a9b6f0d1001',
+      '',
+      '\tcolumn MetricName',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: MetricName',
+      '',
+      '\tcolumn MetricValue',
+      '\t\tdataType: double',
+      '\t\tsourceColumn: MetricValue',
+      '',
+      "\tmeasure 'MCP Ready %' = AVERAGE(GovernanceMetrics[MetricValue])",
+      '\t\tformatString: 0.00"%"',
+      '',
+      '\tpartition GovernanceMetrics-partition = m',
+      '\t\tmode: import',
+      '\t\tsource =',
+      '\t\t\t\tlet',
+      '\t\t\t\t    Source = #table(',
+      '\t\t\t\t        {"MetricName", "MetricValue"},',
+      '\t\t\t\t        {',
+      `\t\t\t\t            {"CompletenessPct", ${summary.kpis.completenessPct}},`,
+      `\t\t\t\t            {"ManualReviewPct", ${summary.kpis.manualReviewPct}},`,
+      `\t\t\t\t            {"ReadinessPct", ${summary.kpis.readinessPct}},`,
+      `\t\t\t\t            {"McpReadyPct", ${summary.kpis.mcpReadyPct}}`,
+      '\t\t\t\t        }',
+      '\t\t\t\t    )',
+      '\t\t\t\tin',
+      '\t\t\t\t    Source',
+    ].join('\n')
+
+    files['data/summary.json'] = JSON.stringify(summary, null, 2)
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'dashboard.export_pbip',
+      entity: 'dashboard',
+      entityId: orgId,
+      metadata: {
+        projectName,
+        pagesCount: pages.length,
+        mcpReadyPct: summary.kpis.mcpReadyPct,
+      },
+    })
+
+    return {
+      projectName,
+      files,
+      summary,
+    }
+  }
+}
