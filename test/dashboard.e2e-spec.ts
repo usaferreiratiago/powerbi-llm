@@ -58,7 +58,6 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
   it('computes governance KPIs and object completeness across raw and enriched TMDL documents', async () => {
     const user = await registerUser(ctx.app)
 
-    // Seed glossary term for enrichment
     await request(ctx.app.getHttpServer())
       .post(`/api/v1/organizations/${user.organizationId}/glossary`)
       .set(bearer(user.accessToken))
@@ -69,7 +68,6 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
       })
       .expect(201)
 
-    // Store two TMDL documents: one raw, one enriched
     const rawRes = await request(ctx.app.getHttpServer())
       .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
       .set(bearer(user.accessToken))
@@ -100,7 +98,6 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
       })
       .expect(201)
 
-    // Fetch full summary
     const summaryRes = await request(ctx.app.getHttpServer())
       .get(`/api/v1/organizations/${user.organizationId}/dashboard/summary`)
       .set(bearer(user.accessToken))
@@ -122,7 +119,6 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
     expect(summary.byDocument).toHaveLength(2)
     expect(summary.objects).toHaveLength(6)
 
-    // Fetch filtered summary without objects payload
     const filteredRes = await request(ctx.app.getHttpServer())
       .get(
         `/api/v1/organizations/${user.organizationId}/dashboard/summary?status=ENRICHED&includeObjects=false`,
@@ -137,7 +133,7 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
     expect((rawRes.body as TmdlDoc).id).toBeTruthy()
   })
 
-  it('generates a customizable default PBIP project bundle and records an audit log', async () => {
+  it('generates a customizable default PBIP project bundle (JSON and ZIP) and records audit logs', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
@@ -159,6 +155,7 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
       .post(`/api/v1/organizations/${user.organizationId}/dashboard/export-pbip`)
       .set(bearer(user.accessToken))
       .send({
+        format: 'json',
         title: 'Custom Governance Monitor',
         pages: customPages,
         completenessWeight: 0.4,
@@ -169,9 +166,7 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
 
     const bundle = exportRes.body as GeneratedPbipBundle
     expect(bundle.projectName).toBe('Custom_Governance_Monitor')
-    expect(
-      bundle.files['Custom_Governance_Monitor.pbip'],
-    ).toBeDefined()
+    expect(bundle.files['Custom_Governance_Monitor.pbip']).toBeDefined()
     expect(
       bundle.files['Custom_Governance_Monitor.Report/definition.pbir'],
     ).toBeDefined()
@@ -194,13 +189,31 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
       expect(pageFile).toContain(customPages[i])
     }
 
+    const zipRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/dashboard/export-pbip`)
+      .set(bearer(user.accessToken))
+      .responseType('arraybuffer')
+      .send({
+        format: 'zip',
+        title: 'Custom Governance Monitor',
+        pages: customPages,
+      })
+      .expect(201)
+
+    expect(zipRes.headers['content-type']).toContain('application/zip')
+    expect(zipRes.headers['content-disposition']).toContain(
+      'Custom_Governance_Monitor.zip',
+    )
+    const zipBuf = Buffer.from(zipRes.body as ArrayBuffer)
+    expect(zipBuf.subarray(0, 4).toString('binary')).toBe('PK\x03\x04')
+
     const auditLogs = await ctx.prisma.auditLog.findMany({
       where: {
         organizationId: user.organizationId,
         action: 'dashboard.export_pbip',
       },
     })
-    expect(auditLogs).toHaveLength(1)
+    expect(auditLogs).toHaveLength(2)
   })
 
   it('rejects invalid UUIDs and returns 404 for unknown organizations', async () => {

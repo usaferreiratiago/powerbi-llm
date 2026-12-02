@@ -7,7 +7,9 @@ import {
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common'
+import type { Response } from 'express'
 import {
   DashboardService,
   DashboardSummaryResponse,
@@ -43,9 +45,27 @@ export class DashboardController {
     @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() dto: ExportDashboardPbipDto,
     @Req() req: RequestWithUser,
-  ): Promise<GeneratedPbipBundle> {
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<GeneratedPbipBundle | void> {
     const actorId =
       req.user?.id ?? req.user?.sub ?? req.user?.userId ?? 'system'
-    return this.dashboardService.generateDefaultPbip(orgId, actorId, dto)
+    const bundle = await this.dashboardService.generateDefaultPbip(
+      orgId,
+      actorId,
+      dto,
+    )
+
+    if (dto.format === 'zip') {
+      const zipBuffer = this.dashboardService.buildZipBuffer(bundle)
+      res.setHeader('Content-Type', 'application/zip')
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${bundle.projectName}.zip"`,
+      )
+      res.end(zipBuffer)
+      return
+    }
+
+    return bundle
   }
 }

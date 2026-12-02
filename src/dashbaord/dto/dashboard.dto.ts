@@ -71,6 +71,10 @@ export class DashboardQueryDto {
 
 export class ExportDashboardPbipDto {
   @IsOptional()
+  @IsIn(['json', 'zip'])
+  format?: 'json' | 'zip'
+
+  @IsOptional()
   @IsString()
   @MaxLength(120)
   semanticModelId?: string
