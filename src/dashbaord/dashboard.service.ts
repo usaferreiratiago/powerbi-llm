@@ -76,7 +76,7 @@ export class DashboardService {
     private readonly audit: AuditService,
   ) {}
 
-  private async ensureOrganization(orgId: string) {
+  private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: orgId },
       select: { id: true },
@@ -91,7 +91,11 @@ export class DashboardService {
     completenessWeight?: number
     manualReviewWeight?: number
     readinessWeight?: number
-  }) {
+  }): {
+    completeness: number
+    manualReview: number
+    readiness: number
+  } {
     const c = dto?.completenessWeight ?? 0.35
     const m = dto?.manualReviewWeight ?? 0.35
     const r = dto?.readinessWeight ?? 0.3
@@ -118,6 +122,14 @@ export class DashboardService {
       return trimmed.slice(1, -1).replace(/''/g, "'").trim()
     }
     return trimmed
+  }
+
+  private escapeTmdlString(value: string): string {
+    return value.replace(/"/g, '""').replace(/\r?\n/g, ' ')
+  }
+
+  private escapeMString(value: string): string {
+    return value.replace(/"/g, '""').replace(/\r?\n/g, ' ')
   }
 
   private parseTmdlObjects(doc: {
@@ -457,10 +469,32 @@ export class DashboardService {
       2,
     )
 
+    const safeTitleTmdl = this.escapeTmdlString(rawTitle)
+    const safeMaturityStage = this.escapeMString(summary.kpis.maturityStage)
+    const safeGeneratedAt = this.escapeMString(summary.generatedAtUtc)
+
+    const docRowsM =
+      summary.byDocument.length > 0
+        ? summary.byDocument
+            .map((doc) => {
+              const docName = this.escapeMString(doc.name)
+              const tableName = this.escapeMString(doc.tableName ?? '')
+              const status = this.escapeMString(doc.status)
+              const updatedAt = this.escapeMString(
+                doc.updatedAt instanceof Date
+                  ? doc.updatedAt.toISOString()
+                  : String(doc.updatedAt),
+              )
+              return `            {"${docName}", "${tableName}", "${status}", ${doc.objectCount}, ${doc.avgCompletenessPct}, "${updatedAt}"}`
+            })
+            .join(',\n')
+        : '            {"No Documents", "", "NONE", 0, 0, ""}'
+
     files[`${projectName}.SemanticModel/definition/model.tmdl`] = [
       'model SemanticModelGovernance',
       '\tculture: en-US',
       '\tdefaultPowerBIDataSourceVersion: powerBI_V3',
+      `\t/// Default semantic model generated for "${safeTitleTmdl}"`,
       '',
       'table GovernanceMetrics',
       '\tlineageTag: 9f4f20c4-4d89-4c5c-9c8b-7a9b6f0d1001',
@@ -472,8 +506,26 @@ export class DashboardService {
       '\tcolumn MetricValue',
       '\t\tdataType: double',
       '\t\tsourceColumn: MetricValue',
+      '\t\tformatString: 0.00',
       '',
-      "\tmeasure 'MCP Ready %' = AVERAGE(GovernanceMetrics[MetricValue])",
+      '\tcolumn MaturityStage',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: MaturityStage',
+      '',
+      '\tcolumn GeneratedAtUtc',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: GeneratedAtUtc',
+      '',
+      `\tmeasure 'MCP Ready %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "McpReadyPct")`,
+      '\t\tformatString: 0.00"%"',
+      '',
+      `\tmeasure 'Metadata Completeness %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "CompletenessPct")`,
+      '\t\tformatString: 0.00"%"',
+      '',
+      `\tmeasure 'Object Readiness %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ReadinessPct")`,
+      '\t\tformatString: 0.00"%"',
+      '',
+      `\tmeasure 'Manual Review %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ManualReviewPct")`,
       '\t\tformatString: 0.00"%"',
       '',
       '\tpartition GovernanceMetrics-partition = m',
@@ -481,12 +533,59 @@ export class DashboardService {
       '\t\tsource =',
       '\t\t\t\tlet',
       '\t\t\t\t    Source = #table(',
-      '\t\t\t\t        {"MetricName", "MetricValue"},',
+      '\t\t\t\t        {"MetricName", "MetricValue", "MaturityStage", "GeneratedAtUtc"},',
       '\t\t\t\t        {',
-      `\t\t\t\t            {"CompletenessPct", ${summary.kpis.completenessPct}},`,
-      `\t\t\t\t            {"ManualReviewPct", ${summary.kpis.manualReviewPct}},`,
-      `\t\t\t\t            {"ReadinessPct", ${summary.kpis.readinessPct}},`,
-      `\t\t\t\t            {"McpReadyPct", ${summary.kpis.mcpReadyPct}}`,
+      `\t\t\t\t            {"CompletenessPct", ${summary.kpis.completenessPct}, "${safeMaturityStage}", "${safeGeneratedAt}"},`,
+      `\t\t\t\t            {"ManualReviewPct", ${summary.kpis.manualReviewPct}, "${safeMaturityStage}", "${safeGeneratedAt}"},`,
+      `\t\t\t\t            {"ReadinessPct", ${summary.kpis.readinessPct}, "${safeMaturityStage}", "${safeGeneratedAt}"},`,
+      `\t\t\t\t            {"McpReadyPct", ${summary.kpis.mcpReadyPct}, "${safeMaturityStage}", "${safeGeneratedAt}"}`,
+      '\t\t\t\t        }',
+      '\t\t\t\t    )',
+      '\t\t\t\tin',
+      '\t\t\t\t    Source',
+      '',
+      'table DocumentsSummary',
+      '\tlineageTag: 9f4f20c4-4d89-4c5c-9c8b-7a9b6f0d1002',
+      '',
+      '\tcolumn DocumentName',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: DocumentName',
+      '',
+      '\tcolumn TableName',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: TableName',
+      '',
+      '\tcolumn Status',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: Status',
+      '',
+      '\tcolumn ObjectCount',
+      '\t\tdataType: int64',
+      '\t\tsourceColumn: ObjectCount',
+      '',
+      '\tcolumn AvgCompletenessPct',
+      '\t\tdataType: double',
+      '\t\tsourceColumn: AvgCompletenessPct',
+      '\t\tformatString: 0.00"%"',
+      '',
+      '\tcolumn UpdatedAt',
+      '\t\tdataType: string',
+      '\t\tsourceColumn: UpdatedAt',
+      '',
+      "\tmeasure 'Total Objects' = SUM(DocumentsSummary[ObjectCount])",
+      '\t\tformatString: #,0',
+      '',
+      "\tmeasure 'Avg Document Completeness %' = AVERAGE(DocumentsSummary[AvgCompletenessPct])",
+      '\t\tformatString: 0.00"%"',
+      '',
+      '\tpartition DocumentsSummary-partition = m',
+      '\t\tmode: import',
+      '\t\tsource =',
+      '\t\t\t\tlet',
+      '\t\t\t\t    Source = #table(',
+      '\t\t\t\t        {"DocumentName", "TableName", "Status", "ObjectCount", "AvgCompletenessPct", "UpdatedAt"},',
+      '\t\t\t\t        {',
+      docRowsM,
       '\t\t\t\t        }',
       '\t\t\t\t    )',
       '\t\t\t\tin',
