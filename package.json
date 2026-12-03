@@ -65,7 +65,7 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
-    "@nestjs/testing": "^11.2.12",
+    "@nestjs/testing": "^12.6.3",
     "@prisma/prisma7": "^7.10.1",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
