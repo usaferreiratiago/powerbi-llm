@@ -11,7 +11,7 @@ import {
   scryptSync,
 } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
-import type { AiProviderConfig, Prisma } from '../generated/prisma/client'
+import type { AiProviderConfig } from '../generated/prisma/client'
 import { AiProvider as PrismaAiProvider } from '../generated/prisma/enums'
 import { PrismaService } from '../prisma/prisma.service'
 import { AiProvider, GenerateAiDto, SaveAiConfigDto } from './dto/ai.dto'
@@ -95,7 +95,9 @@ export class AiService {
     return value as unknown as AiProvider
   }
 
-  private toPrismaProvider(value: AiProvider | PrismaAiProvider): PrismaAiProvider {
+  private toPrismaProvider(
+    value: AiProvider | PrismaAiProvider,
+  ): PrismaAiProvider {
     return value as unknown as PrismaAiProvider
   }
 
@@ -103,11 +105,15 @@ export class AiService {
     return Object.values(AI_PROVIDER_CATALOG)
   }
 
-  getProviderCatalog(provider: AiProvider | PrismaAiProvider): AiProviderCatalogItem {
+  getProviderCatalog(
+    provider: AiProvider | PrismaAiProvider,
+  ): AiProviderCatalogItem {
     const dtoProvider = this.toDtoProvider(provider)
     const item = AI_PROVIDER_CATALOG[dtoProvider]
     if (!item) {
-      throw new BadRequestException(`Unsupported AI provider: ${String(provider)}`)
+      throw new BadRequestException(
+        `Unsupported AI provider: ${String(provider)}`,
+      )
     }
     return item
   }
@@ -277,48 +283,52 @@ export class AiService {
     const maxTokens = dto.maxTokens ?? existing?.maxTokens ?? 2048
     const isActive = dto.isActive ?? true
 
-    const saved: AiProviderConfig = await this.prisma.$transaction(
-      async (tx: Prisma.TransactionClient) => {
-        if (isActive) {
-          await tx.aiProviderConfig.updateMany({
-            where: {
-              organizationId: orgId,
-              provider: { not: prismaProvider },
-            },
-            data: { isActive: false },
-          })
-        }
+    const aiProviderConfigModel = this.prisma.aiProviderConfig
 
-        return tx.aiProviderConfig.upsert({
+    const saved = (await this.prisma.$transaction(async (tx) => {
+      const txClient = tx as unknown as {
+        aiProviderConfig: typeof aiProviderConfigModel
+      }
+
+      if (isActive) {
+        await txClient.aiProviderConfig.updateMany({
           where: {
-            organizationId_provider: {
-              organizationId: orgId,
-              provider: prismaProvider,
-            },
+            organizationId: orgId,
+            provider: { not: prismaProvider },
           },
-          create: {
+          data: { isActive: false },
+        })
+      }
+
+      return txClient.aiProviderConfig.upsert({
+        where: {
+          organizationId_provider: {
             organizationId: orgId,
             provider: prismaProvider,
-            model,
-            encryptedKey,
-            keyHint,
-            systemPrompt,
-            temperature,
-            maxTokens,
-            isActive,
           },
-          update: {
-            model,
-            encryptedKey,
-            keyHint,
-            systemPrompt,
-            temperature,
-            maxTokens,
-            isActive,
-          },
-        })
-      },
-    )
+        },
+        create: {
+          organizationId: orgId,
+          provider: prismaProvider,
+          model,
+          encryptedKey,
+          keyHint,
+          systemPrompt,
+          temperature,
+          maxTokens,
+          isActive,
+        },
+        update: {
+          model,
+          encryptedKey,
+          keyHint,
+          systemPrompt,
+          temperature,
+          maxTokens,
+          isActive,
+        },
+      })
+    })) as AiProviderConfig
 
     await this.audit.record({
       organizationId: orgId,
@@ -387,7 +397,9 @@ export class AiService {
     const activeConfig = allConfigs.find((c) => c.isActive) ?? allConfigs[0]
     const provider: AiProvider =
       dto.provider ??
-      (activeConfig ? this.toDtoProvider(activeConfig.provider) : AiProvider.GEMINI)
+      (activeConfig
+        ? this.toDtoProvider(activeConfig.provider)
+        : AiProvider.GEMINI)
     const catalog = this.getProviderCatalog(provider)
 
     const providerConfig = allConfigs.find(
@@ -459,7 +471,9 @@ export class AiService {
     }
 
     const text = data?.content
-      ?.filter((block) => block.type === 'text' && typeof block.text === 'string')
+      ?.filter(
+        (block) => block.type === 'text' && typeof block.text === 'string',
+      )
       .map((block) => block.text)
       .join('\n')
       .trim()
