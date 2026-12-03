@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common'
 import { AiService } from '../ai/ai.service'
 import { AuditService } from '../audit/audit.service'
+import type { GlossaryTerm } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { CreateTmdlDto, EnrichTmdlDto, UpdateTmdlDto } from './dto/tmdl.dto'
 
@@ -69,16 +70,18 @@ export class TmdlService {
   }
 
   private async loadGlossaryEntries(orgId: string): Promise<GlossaryEntry[]> {
-    const rows = await this.prisma.glossaryTerm.findMany({
+    const rows: GlossaryTerm[] = await this.prisma.glossaryTerm.findMany({
       where: { organizationId: orgId },
       orderBy: { term: 'asc' },
     })
 
-    return rows.map((row) => {
-      const rawSynonyms = Array.isArray(row.synonyms) ? row.synonyms : []
-      const synonyms = rawSynonyms
-        .filter((s): s is string => typeof s === 'string')
-        .map((s) => s.trim())
+    return rows.map((row: GlossaryTerm): GlossaryEntry => {
+      const rawSynonyms: unknown[] = Array.isArray(row.synonyms)
+        ? row.synonyms
+        : []
+      const synonyms: string[] = rawSynonyms
+        .filter((s: unknown): s is string => typeof s === 'string')
+        .map((s: string) => s.trim())
         .filter(Boolean)
 
       return {
