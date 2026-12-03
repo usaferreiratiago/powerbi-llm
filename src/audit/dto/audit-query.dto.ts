@@ -4,7 +4,8 @@ import { PaginationDto } from '../../common/dto/pagination.dto'
 
 export class AuditQueryDto extends PaginationDto {
   @ApiPropertyOptional({
-    description: 'Filter audit logs by exact action name (e.g. member.add, measure.approve).',
+    description:
+      'Filter audit logs by exact action name (e.g., member.add, measure.approve, dashboard.export_pbip).',
     example: 'member.add',
   })
   @IsOptional()
@@ -13,7 +14,8 @@ export class AuditQueryDto extends PaginationDto {
   action?: string
 
   @ApiPropertyOptional({
-    description: 'Filter audit logs by target entity type (e.g. membership, measure, semantic_model).',
+    description:
+      'Filter audit logs by target entity type (e.g., membership, measure, semantic_model, dashboard).',
     example: 'membership',
   })
   @IsOptional()

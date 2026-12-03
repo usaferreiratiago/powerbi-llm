@@ -44,6 +44,7 @@ model Organization {
   updatedAt DateTime @updatedAt
 
   companyProfile CompanyProfile?
+  fabricConfig   FabricIntegrationConfig?
   aiConfigs      AiProviderConfig[]
   tmdlDocuments  TmdlDocument[]
   memberships    Membership[]
@@ -53,6 +54,31 @@ model Organization {
   auditLogs      AuditLog[]
 
   @@map("organizations")
+}
+
+model FabricIntegrationConfig {
+  id               String   @id @default(uuid(7))
+  organizationId   String   @unique
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  entraClientId     String?
+  entraClientSecret String?
+  entraTenantId     String?
+  entraRedirectUri  String?
+
+  pbiTenantId      String?
+  pbiClientId      String?
+  pbiClientSecret  String?
+  pbiWorkspaceId   String?
+  pbiDatasetId     String?
+
+  mcpEndpoint      String?
+  isActive         Boolean  @default(true)
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@map("fabric_integration_configs")
 }
 
 model CompanyProfile {

@@ -9,6 +9,76 @@ import {
   MaxLength,
 } from 'class-validator'
 
+export class UpsertFabricConfigDto {
+  @ApiPropertyOptional({ description: 'Microsoft Entra ID Client ID (ENTRA_CLIENT_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  entraClientId?: string
+
+  @ApiPropertyOptional({ description: 'Microsoft Entra ID Client Secret (ENTRA_CLIENT_SECRET).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  entraClientSecret?: string
+
+  @ApiPropertyOptional({ description: 'Microsoft Entra ID Tenant ID (ENTRA_TENANT_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  entraTenantId?: string
+
+  @ApiPropertyOptional({
+    description: 'Microsoft Entra ID Redirect URI (ENTRA_REDIRECT_URI).',
+    example: 'http://localhost:53100/callback',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  entraRedirectUri?: string
+
+  @ApiPropertyOptional({ description: 'Power BI Tenant ID (PBI_TENANT_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  pbiTenantId?: string
+
+  @ApiPropertyOptional({ description: 'Power BI Client ID (PBI_CLIENT_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  pbiClientId?: string
+
+  @ApiPropertyOptional({ description: 'Power BI Client Secret (PBI_CLIENT_SECRET).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  pbiClientSecret?: string
+
+  @ApiPropertyOptional({ description: 'Power BI Workspace ID (PBI_WORKSPACE_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  pbiWorkspaceId?: string
+
+  @ApiPropertyOptional({ description: 'Power BI Dataset ID (PBI_DATASET_ID).' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  pbiDatasetId?: string
+
+  @ApiPropertyOptional({ description: 'Optional custom Fabric Power BI MCP endpoint URL.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  mcpEndpoint?: string
+
+  @ApiPropertyOptional({ description: 'Whether this live configuration is enabled.', default: true })
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean
+}
+
 export class FabricMcpRequestDto {
   @ApiProperty({
     description: 'JSON-RPC method name for the Fabric Power BI MCP server.',
@@ -36,7 +106,7 @@ export class FabricMcpRequestDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional Microsoft Entra ID / Fabric access token override. If omitted, the server uses configured Fabric credentials.',
+      'Optional Microsoft Entra ID / Fabric access token override. If omitted, the server exchanges stored/configured credentials or uses a static token.',
   })
   @IsOptional()
   @IsString()
@@ -44,7 +114,7 @@ export class FabricMcpRequestDto {
   accessToken?: string
 
   @ApiPropertyOptional({
-    description: 'Optional Fabric workspace ID context header or metadata.',
+    description: 'Optional Fabric workspace ID context override.',
   })
   @IsOptional()
   @IsString()

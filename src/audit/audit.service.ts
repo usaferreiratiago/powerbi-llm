@@ -1,23 +1,55 @@
-import { Injectable } from '@nestjs/common'
+import { BadRequestException, Injectable, Logger } from '@nestjs/common'
 import { Prisma } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { AuditQueryDto } from './dto/audit-query.dto'
 
 export interface AuditEntry {
   organizationId: string
-  actorId?: string
+  actorId?: string | null
   action: string
   entity: string
-  entityId?: string
-  metadata?: Prisma.InputJsonValue
+  entityId?: string | null
+  metadata?: Prisma.InputJsonValue | null
 }
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 @Injectable()
 export class AuditService {
+  private readonly logger = new Logger(AuditService.name)
+
   constructor(private readonly prisma: PrismaService) {}
 
-  record(entry: AuditEntry) {
-    return this.prisma.auditLog.create({ data: entry })
+  async record(entry: AuditEntry) {
+    try {
+      const normalizedActorId =
+        entry.actorId && UUID_REGEX.test(entry.actorId.trim())
+          ? entry.actorId.trim()
+          : null
+
+      const data: Prisma.AuditLogCreateInput = {
+        organization: { connect: { id: entry.organizationId } },
+        ...(normalizedActorId
+          ? { actor: { connect: { id: normalizedActorId } } }
+          : {}),
+        action: entry.action.trim(),
+        entity: entry.entity.trim(),
+        entityId: entry.entityId?.trim() || null,
+        ...(entry.metadata !== undefined && entry.metadata !== null
+          ? { metadata: entry.metadata }
+          : {}),
+      }
+
+      return await this.prisma.auditLog.create({ data })
+    } catch (error) {
+      this.logger.warn(
+        `Failed to persist audit log (${entry.action} on ${entry.entity}): ${
+          error instanceof Error ? error.message : 'Unknown error'
+        }`,
+      )
+      return null
+    }
   }
 
   async list(organizationId: string, query: AuditQueryDto) {
@@ -26,10 +58,18 @@ export class AuditService {
 
     const createdAtFilter: Prisma.DateTimeFilter = {}
     if (query.from) {
-      createdAtFilter.gte = new Date(query.from)
+      const parsedFrom = new Date(query.from)
+      if (Number.isNaN(parsedFrom.getTime())) {
+        throw new BadRequestException('Invalid "from" timestamp.')
+      }
+      createdAtFilter.gte = parsedFrom
     }
     if (query.to) {
-      createdAtFilter.lte = new Date(query.to)
+      const parsedTo = new Date(query.to)
+      if (Number.isNaN(parsedTo.getTime())) {
+        throw new BadRequestException('Invalid "to" timestamp.')
+      }
+      createdAtFilter.lte = parsedTo
     }
 
     const where: Prisma.AuditLogWhereInput = {
@@ -44,6 +84,15 @@ export class AuditService {
     const [items, total] = await this.prisma.$transaction([
       this.prisma.auditLog.findMany({
         where,
+        include: {
+          actor: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+            },
+          },
+        },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,

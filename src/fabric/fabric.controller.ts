@@ -6,6 +6,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common'
@@ -21,6 +22,7 @@ import {
   CallFabricToolDto,
   FabricHealthQueryDto,
   FabricMcpRequestDto,
+  UpsertFabricConfigDto,
 } from './dto/fabric-mcp.dto'
 import { FabricService } from './fabric.service'
 
@@ -30,6 +32,28 @@ import { FabricService } from './fabric.service'
 @UseGuards(OrgAccessGuard)
 export class FabricController {
   constructor(private readonly fabricService: FabricService) {}
+
+  @Get('config')
+  @Roles(Role.VIEWER)
+  @ApiOperation({
+    summary: 'Get stored Microsoft Entra ID and Power BI credentials configuration',
+  })
+  getConfig(@Param('orgId', ParseUUIDPipe) orgId: string) {
+    return this.fabricService.getConfig(orgId)
+  }
+
+  @Put('config')
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary: 'Save or update Microsoft Entra ID and Power BI credentials in Prisma for live mode',
+  })
+  upsertConfig(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @CurrentUser() user: AuthUser,
+    @Body() dto: UpsertFabricConfigDto,
+  ) {
+    return this.fabricService.upsertConfig(orgId, user.sub, dto)
+  }
 
   @Get('status')
   @Roles(Role.VIEWER)
