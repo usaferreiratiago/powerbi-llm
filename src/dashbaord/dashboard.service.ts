@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { AuditService } from '../audit/audit.service'
+import type { TmdlDocument } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import {
   DASHBOARD_PAGE_VALUES,
@@ -275,7 +276,7 @@ export class DashboardService {
       whereClause.status = query.status
     }
 
-    const [docs, glossaryCount] = await Promise.all([
+    const [docs, glossaryCount]: [TmdlDocument[], number] = await Promise.all([
       this.prisma.tmdlDocument.findMany({
         where: whereClause,
         orderBy: { updatedAt: 'desc' },
