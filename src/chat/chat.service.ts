@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { AuditService } from '../audit/audit.service'
+import type { GlossaryTerm, TmdlDocument } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { AskTmdlChatDto, ChatProvider } from './dto/chat.dto'
 
@@ -20,6 +21,22 @@ export type TmdlChatResponse = {
   answer: string
   sources: TmdlSourceReference[]
   generatedAtUtc: string
+}
+
+type RankedTmdlDoc = {
+  id: string
+  name: string
+  tableName: string | null
+  status: string
+  content: string
+  score: number
+  matchedObjects: string[]
+}
+
+type NormalizedGlossaryItem = {
+  term: string
+  definition: string
+  synonyms: string[]
 }
 
 @Injectable()
@@ -113,19 +130,8 @@ export class ChatService {
 
   private buildContextPrompt(
     question: string,
-    rankedDocs: Array<{
-      id: string
-      name: string
-      tableName: string | null
-      status: string
-      content: string
-      matchedObjects: string[]
-    }>,
-    glossaryTerms: Array<{
-      term: string
-      definition: string
-      synonyms: string[]
-    }>,
+    rankedDocs: RankedTmdlDoc[],
+    glossaryTerms: NormalizedGlossaryItem[],
     history: Array<{ role: 'user' | 'assistant'; content: string }>,
   ): string {
     const tmdlSections = rankedDocs
@@ -313,13 +319,7 @@ export class ChatService {
 
   private buildFallbackAnswer(
     question: string,
-    rankedDocs: Array<{
-      name: string
-      tableName: string | null
-      status: string
-      content: string
-      matchedObjects: string[]
-    }>,
+    rankedDocs: RankedTmdlDoc[],
   ): string {
     if (rankedDocs.length === 0) {
       return 'No TMDL documents were found for the current filter criteria. Upload or select a TMDL document first.'
@@ -376,19 +376,20 @@ export class ChatService {
       whereClause.id = { in: dto.documentIds }
     }
 
-    const [docs, glossaryTerms] = await Promise.all([
-      this.prisma.tmdlDocument.findMany({
-        where: whereClause,
-        orderBy: { updatedAt: 'desc' },
-      }),
-      this.prisma.glossaryTerm.findMany({
-        where: { organizationId: orgId },
-        orderBy: { term: 'asc' },
-      }),
-    ])
+    const [docs, glossaryTerms]: [TmdlDocument[], GlossaryTerm[]] =
+      await Promise.all([
+        this.prisma.tmdlDocument.findMany({
+          where: whereClause,
+          orderBy: { updatedAt: 'desc' },
+        }),
+        this.prisma.glossaryTerm.findMany({
+          where: { organizationId: orgId },
+          orderBy: { term: 'asc' },
+        }),
+      ])
 
     const maxDocs = dto.maxContextDocs ?? 8
-    const ranked = docs
+    const ranked: RankedTmdlDoc[] = docs
       .map((doc) => {
         const effectiveContent = doc.enrichedContent || doc.rawContent || ''
         const objects = this.extractObjectNames(effectiveContent)
@@ -410,11 +411,13 @@ export class ChatService {
       .sort((a, b) => b.score - a.score)
       .slice(0, maxDocs)
 
-    const normalizedGlossary = glossaryTerms.map((g) => ({
-      term: g.term,
-      definition: g.definition,
-      synonyms: this.normalizeSynonyms(g.synonyms),
-    }))
+    const normalizedGlossary: NormalizedGlossaryItem[] = glossaryTerms.map(
+      (g) => ({
+        term: g.term,
+        definition: g.definition,
+        synonyms: this.normalizeSynonyms(g.synonyms),
+      }),
+    )
 
     const prompt = this.buildContextPrompt(
       dto.question,
