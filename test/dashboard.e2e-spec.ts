@@ -173,11 +173,20 @@ describe('Dashboard summary and PBIP export endpoints (e2e)', () => {
     expect(
       bundle.files['Custom_Governance_Monitor.Report/definition/report.json'],
     ).toBeDefined()
-    expect(
+
+    const modelTmdl =
       bundle.files[
         'Custom_Governance_Monitor.SemanticModel/definition/model.tmdl'
-      ],
-    ).toContain('table GovernanceMetrics')
+      ]
+    expect(modelTmdl).toBeDefined()
+    expect(modelTmdl).toContain('table GovernanceMetrics')
+    expect(modelTmdl).toContain('table DocumentsSummary')
+    expect(modelTmdl).toContain("measure 'MCP Ready %'")
+    expect(modelTmdl).toContain("measure 'Metadata Completeness %'")
+    expect(modelTmdl).toContain("measure 'Object Readiness %'")
+    expect(modelTmdl).toContain("measure 'Total Objects'")
+    expect(modelTmdl).toContain('sales.tmdl')
+
     expect(bundle.files['data/summary.json']).toBeDefined()
 
     for (let i = 0; i < customPages.length; i += 1) {
