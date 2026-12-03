@@ -7,6 +7,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
 import { PrismaService } from '../prisma/prisma.service'
 import {
@@ -20,6 +26,9 @@ export const DEFAULT_FABRIC_POWERBI_MCP_URL =
 
 export const DEFAULT_FABRIC_SCOPE =
   'https://api.fabric.microsoft.com/.default'
+
+const ENCRYPTED_PREFIX = 'enc:v1:'
+const CIPHER_ALGORITHM = 'aes-256-gcm'
 
 export type JsonRpcId = string | number | null
 
@@ -59,6 +68,7 @@ export class FabricService {
   private readonly logger = new Logger(FabricService.name)
   private readonly defaultMcpEndpoint: string
   private readonly requestTimeoutMs: number
+  private readonly encryptionKey: Buffer
   private readonly tokenCache = new Map<string, CachedToken>()
 
   constructor(
@@ -77,6 +87,91 @@ export class FabricService {
     )
     this.requestTimeoutMs =
       Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 30000
+
+    const secretSeed =
+      this.config.get<string>('FABRIC_ENCRYPTION_KEY') ??
+      this.config.get<string>('ENCRYPTION_KEY') ??
+      this.config.get<string>('JWT_SECRET') ??
+      'dev-only-fabric-encryption-key-change-me'
+
+    if (
+      !this.config.get<string>('FABRIC_ENCRYPTION_KEY') &&
+      !this.config.get<string>('ENCRYPTION_KEY')
+    ) {
+      this.logger.warn(
+        'FABRIC_ENCRYPTION_KEY / ENCRYPTION_KEY is not explicitly set; deriving key from fallback seed.',
+      )
+    }
+
+    this.encryptionKey = createHash('sha256').update(secretSeed).digest()
+  }
+
+  private encryptValue(plainText: string | null | undefined): string | null {
+    if (plainText === undefined || plainText === null) {
+      return null
+    }
+    const trimmed = plainText.trim()
+    if (!trimmed) {
+      return null
+    }
+    if (trimmed.startsWith(ENCRYPTED_PREFIX)) {
+      return trimmed
+    }
+
+    const iv = randomBytes(12)
+    const cipher = createCipheriv(CIPHER_ALGORITHM, this.encryptionKey, iv)
+    const encrypted = Buffer.concat([
+      cipher.update(trimmed, 'utf8'),
+      cipher.final(),
+    ])
+    const authTag = cipher.getAuthTag()
+
+    return `${ENCRYPTED_PREFIX}${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`
+  }
+
+  private decryptValue(storedValue: string | null | undefined): string | null {
+    if (!storedValue) {
+      return null
+    }
+
+    if (!storedValue.startsWith(ENCRYPTED_PREFIX)) {
+      // Backward compatibility for legacy unencrypted rows
+      return storedValue
+    }
+
+    const parts = storedValue.slice(ENCRYPTED_PREFIX.length).split(':')
+    if (parts.length !== 3) {
+      throw new InternalServerErrorException(
+        'Invalid encrypted Fabric credential payload format.',
+      )
+    }
+
+    const [ivB64, authTagB64, cipherB64] = parts
+    const iv = Buffer.from(ivB64, 'base64')
+    const authTag = Buffer.from(authTagB64, 'base64')
+    const cipherText = Buffer.from(cipherB64, 'base64')
+
+    const decipher = createDecipheriv(CIPHER_ALGORITHM, this.encryptionKey, iv)
+    decipher.setAuthTag(authTag)
+
+    const decrypted = Buffer.concat([
+      decipher.update(cipherText),
+      decipher.final(),
+    ])
+
+    return decrypted.toString('utf8')
+  }
+
+  private buildSecretHint(secret: string | null | undefined): string | null {
+    if (!secret) {
+      return null
+    }
+    const trimmed = secret.trim()
+    if (!trimmed) {
+      return null
+    }
+    const tail = trimmed.slice(-4)
+    return `••••${tail}`
   }
 
   async getConfig(orgId: string) {
@@ -85,6 +180,9 @@ export class FabricService {
     })
 
     if (!record) {
+      const envEntraSecret = this.config.get<string>('ENTRA_CLIENT_SECRET')
+      const envPbiSecret = this.config.get<string>('PBI_CLIENT_SECRET')
+
       return {
         organizationId: orgId,
         configured: false,
@@ -94,14 +192,12 @@ export class FabricService {
         entraRedirectUri:
           this.config.get<string>('ENTRA_REDIRECT_URI') ??
           'http://localhost:53100/callback',
-        hasEntraClientSecret: Boolean(
-          this.config.get<string>('ENTRA_CLIENT_SECRET'),
-        ),
+        hasEntraClientSecret: Boolean(envEntraSecret),
+        entraClientSecretHint: this.buildSecretHint(envEntraSecret),
         pbiTenantId: this.config.get<string>('PBI_TENANT_ID') ?? null,
         pbiClientId: this.config.get<string>('PBI_CLIENT_ID') ?? null,
-        hasPbiClientSecret: Boolean(
-          this.config.get<string>('PBI_CLIENT_SECRET'),
-        ),
+        hasPbiClientSecret: Boolean(envPbiSecret),
+        pbiClientSecretHint: this.buildSecretHint(envPbiSecret),
         pbiWorkspaceId: this.config.get<string>('PBI_WORKSPACE_ID') ?? null,
         pbiDatasetId: this.config.get<string>('PBI_DATASET_ID') ?? null,
         mcpEndpoint: this.defaultMcpEndpoint,
@@ -109,20 +205,33 @@ export class FabricService {
       }
     }
 
+    const entraClientId = this.decryptValue(record.entraClientId)
+    const entraTenantId = this.decryptValue(record.entraTenantId)
+    const pbiTenantId = this.decryptValue(record.pbiTenantId)
+    const pbiClientId = this.decryptValue(record.pbiClientId)
+    const pbiWorkspaceId = this.decryptValue(record.pbiWorkspaceId)
+    const pbiDatasetId = this.decryptValue(record.pbiDatasetId)
+
     return {
       id: record.id,
       organizationId: record.organizationId,
       configured: true,
       source: 'database' as const,
-      entraClientId: record.entraClientId,
-      entraTenantId: record.entraTenantId,
+      entraClientId,
+      entraTenantId,
       entraRedirectUri: record.entraRedirectUri,
       hasEntraClientSecret: Boolean(record.entraClientSecret),
-      pbiTenantId: record.pbiTenantId,
-      pbiClientId: record.pbiClientId,
+      entraClientSecretHint:
+        record.entraClientSecretHint ??
+        this.buildSecretHint(this.decryptValue(record.entraClientSecret)),
+      pbiTenantId,
+      pbiClientId,
       hasPbiClientSecret: Boolean(record.pbiClientSecret),
-      pbiWorkspaceId: record.pbiWorkspaceId,
-      pbiDatasetId: record.pbiDatasetId,
+      pbiClientSecretHint:
+        record.pbiClientSecretHint ??
+        this.buildSecretHint(this.decryptValue(record.pbiClientSecret)),
+      pbiWorkspaceId,
+      pbiDatasetId,
       mcpEndpoint: record.mcpEndpoint || this.defaultMcpEndpoint,
       isActive: record.isActive,
       updatedAt: record.updatedAt,
@@ -134,57 +243,87 @@ export class FabricService {
       where: { organizationId: orgId },
     })
 
-    const entraClientSecret =
-      dto.entraClientSecret !== undefined && dto.entraClientSecret.trim() !== ''
-        ? dto.entraClientSecret.trim()
-        : existing?.entraClientSecret ?? null
+    const nextEntraClientId =
+      dto.entraClientId !== undefined
+        ? this.encryptValue(dto.entraClientId)
+        : (existing?.entraClientId ?? null)
 
-    const pbiClientSecret =
+    const nextEntraTenantId =
+      dto.entraTenantId !== undefined
+        ? this.encryptValue(dto.entraTenantId)
+        : (existing?.entraTenantId ?? null)
+
+    const hasNewEntraSecret =
+      dto.entraClientSecret !== undefined && dto.entraClientSecret.trim() !== ''
+    const nextEntraClientSecret = hasNewEntraSecret
+      ? this.encryptValue(dto.entraClientSecret)
+      : (existing?.entraClientSecret ?? null)
+    const nextEntraClientSecretHint = hasNewEntraSecret
+      ? this.buildSecretHint(dto.entraClientSecret)
+      : (existing?.entraClientSecretHint ?? null)
+
+    const nextPbiTenantId =
+      dto.pbiTenantId !== undefined
+        ? this.encryptValue(dto.pbiTenantId)
+        : (existing?.pbiTenantId ?? null)
+
+    const nextPbiClientId =
+      dto.pbiClientId !== undefined
+        ? this.encryptValue(dto.pbiClientId)
+        : (existing?.pbiClientId ?? null)
+
+    const hasNewPbiSecret =
       dto.pbiClientSecret !== undefined && dto.pbiClientSecret.trim() !== ''
-        ? dto.pbiClientSecret.trim()
-        : existing?.pbiClientSecret ?? null
+    const nextPbiClientSecret = hasNewPbiSecret
+      ? this.encryptValue(dto.pbiClientSecret)
+      : (existing?.pbiClientSecret ?? null)
+    const nextPbiClientSecretHint = hasNewPbiSecret
+      ? this.buildSecretHint(dto.pbiClientSecret)
+      : (existing?.pbiClientSecretHint ?? null)
+
+    const nextPbiWorkspaceId =
+      dto.pbiWorkspaceId !== undefined
+        ? this.encryptValue(dto.pbiWorkspaceId)
+        : (existing?.pbiWorkspaceId ?? null)
+
+    const nextPbiDatasetId =
+      dto.pbiDatasetId !== undefined
+        ? this.encryptValue(dto.pbiDatasetId)
+        : (existing?.pbiDatasetId ?? null)
 
     const saved = await this.prisma.fabricIntegrationConfig.upsert({
       where: { organizationId: orgId },
       create: {
         organizationId: orgId,
-        entraClientId: dto.entraClientId?.trim() || null,
-        entraClientSecret,
-        entraTenantId: dto.entraTenantId?.trim() || null,
+        entraClientId: nextEntraClientId,
+        entraClientSecret: nextEntraClientSecret,
+        entraClientSecretHint: nextEntraClientSecretHint,
+        entraTenantId: nextEntraTenantId,
         entraRedirectUri:
           dto.entraRedirectUri?.trim() || 'http://localhost:53100/callback',
-        pbiTenantId: dto.pbiTenantId?.trim() || null,
-        pbiClientId: dto.pbiClientId?.trim() || null,
-        pbiClientSecret,
-        pbiWorkspaceId: dto.pbiWorkspaceId?.trim() || null,
-        pbiDatasetId: dto.pbiDatasetId?.trim() || null,
+        pbiTenantId: nextPbiTenantId,
+        pbiClientId: nextPbiClientId,
+        pbiClientSecret: nextPbiClientSecret,
+        pbiClientSecretHint: nextPbiClientSecretHint,
+        pbiWorkspaceId: nextPbiWorkspaceId,
+        pbiDatasetId: nextPbiDatasetId,
         mcpEndpoint: dto.mcpEndpoint?.trim() || this.defaultMcpEndpoint,
         isActive: dto.isActive ?? true,
       },
       update: {
-        ...(dto.entraClientId !== undefined
-          ? { entraClientId: dto.entraClientId.trim() || null }
-          : {}),
-        entraClientSecret,
-        ...(dto.entraTenantId !== undefined
-          ? { entraTenantId: dto.entraTenantId.trim() || null }
-          : {}),
+        entraClientId: nextEntraClientId,
+        entraClientSecret: nextEntraClientSecret,
+        entraClientSecretHint: nextEntraClientSecretHint,
+        entraTenantId: nextEntraTenantId,
         ...(dto.entraRedirectUri !== undefined
           ? { entraRedirectUri: dto.entraRedirectUri.trim() || null }
           : {}),
-        ...(dto.pbiTenantId !== undefined
-          ? { pbiTenantId: dto.pbiTenantId.trim() || null }
-          : {}),
-        ...(dto.pbiClientId !== undefined
-          ? { pbiClientId: dto.pbiClientId.trim() || null }
-          : {}),
-        pbiClientSecret,
-        ...(dto.pbiWorkspaceId !== undefined
-          ? { pbiWorkspaceId: dto.pbiWorkspaceId.trim() || null }
-          : {}),
-        ...(dto.pbiDatasetId !== undefined
-          ? { pbiDatasetId: dto.pbiDatasetId.trim() || null }
-          : {}),
+        pbiTenantId: nextPbiTenantId,
+        pbiClientId: nextPbiClientId,
+        pbiClientSecret: nextPbiClientSecret,
+        pbiClientSecretHint: nextPbiClientSecretHint,
+        pbiWorkspaceId: nextPbiWorkspaceId,
+        pbiDatasetId: nextPbiDatasetId,
         ...(dto.mcpEndpoint !== undefined
           ? {
               mcpEndpoint:
@@ -205,9 +344,14 @@ export class FabricService {
       entity: 'fabric_integration_config',
       entityId: saved.id,
       metadata: {
-        pbiTenantId: saved.pbiTenantId,
-        pbiWorkspaceId: saved.pbiWorkspaceId,
-        pbiDatasetId: saved.pbiDatasetId,
+        hasEntraClientId: Boolean(saved.entraClientId),
+        hasEntraClientSecret: Boolean(saved.entraClientSecret),
+        hasEntraTenantId: Boolean(saved.entraTenantId),
+        hasPbiTenantId: Boolean(saved.pbiTenantId),
+        hasPbiClientId: Boolean(saved.pbiClientId),
+        hasPbiClientSecret: Boolean(saved.pbiClientSecret),
+        hasPbiWorkspaceId: Boolean(saved.pbiWorkspaceId),
+        hasPbiDatasetId: Boolean(saved.pbiDatasetId),
         isActive: saved.isActive,
       },
     })
@@ -234,15 +378,15 @@ export class FabricService {
           DEFAULT_FABRIC_POWERBI_MCP_URL
         ).replace(/\/+$/, ''),
         entraClientId:
-          dbConfig.entraClientId ??
+          this.decryptValue(dbConfig.entraClientId) ??
           this.config.get<string>('ENTRA_CLIENT_ID') ??
           null,
         entraClientSecret:
-          dbConfig.entraClientSecret ??
+          this.decryptValue(dbConfig.entraClientSecret) ??
           this.config.get<string>('ENTRA_CLIENT_SECRET') ??
           null,
         entraTenantId:
-          dbConfig.entraTenantId ??
+          this.decryptValue(dbConfig.entraTenantId) ??
           this.config.get<string>('ENTRA_TENANT_ID') ??
           null,
         entraRedirectUri:
@@ -250,23 +394,23 @@ export class FabricService {
           this.config.get<string>('ENTRA_REDIRECT_URI') ??
           null,
         pbiTenantId:
-          dbConfig.pbiTenantId ??
+          this.decryptValue(dbConfig.pbiTenantId) ??
           this.config.get<string>('PBI_TENANT_ID') ??
           null,
         pbiClientId:
-          dbConfig.pbiClientId ??
+          this.decryptValue(dbConfig.pbiClientId) ??
           this.config.get<string>('PBI_CLIENT_ID') ??
           null,
         pbiClientSecret:
-          dbConfig.pbiClientSecret ??
+          this.decryptValue(dbConfig.pbiClientSecret) ??
           this.config.get<string>('PBI_CLIENT_SECRET') ??
           null,
         pbiWorkspaceId:
-          dbConfig.pbiWorkspaceId ??
+          this.decryptValue(dbConfig.pbiWorkspaceId) ??
           this.config.get<string>('PBI_WORKSPACE_ID') ??
           null,
         pbiDatasetId:
-          dbConfig.pbiDatasetId ??
+          this.decryptValue(dbConfig.pbiDatasetId) ??
           this.config.get<string>('PBI_DATASET_ID') ??
           null,
         isActive: true,
@@ -383,7 +527,7 @@ export class FabricService {
 
     if (!staticToken) {
       throw new ServiceUnavailableException(
-        'Microsoft Fabric credentials are not configured. Save PBI/Entra credentials in Prisma or provide accessToken.',
+        'Microsoft Fabric credentials are not configured. Save PBI/Entra credentials or provide accessToken.',
       )
     }
 
