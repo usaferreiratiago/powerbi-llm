@@ -11,6 +11,7 @@ import {
   scryptSync,
 } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
+import type { AiProviderConfig, Prisma } from '../generated/prisma/client'
 import { AiProvider as PrismaAiProvider } from '../generated/prisma/enums'
 import { PrismaService } from '../prisma/prisma.service'
 import { AiProvider, GenerateAiDto, SaveAiConfigDto } from './dto/ai.dto'
@@ -164,20 +165,7 @@ export class AiService {
     }
   }
 
-  private serializeConfig(record: {
-    id: string
-    organizationId: string
-    provider: PrismaAiProvider | AiProvider
-    model: string
-    encryptedKey: string | null
-    keyHint: string | null
-    systemPrompt: string | null
-    temperature: number
-    maxTokens: number
-    isActive: boolean
-    createdAt: Date
-    updatedAt: Date
-  }) {
+  private serializeConfig(record: AiProviderConfig) {
     const provider = this.toDtoProvider(record.provider)
     const catalog = this.getProviderCatalog(provider)
     const envFallbackAvailable = Boolean(
@@ -207,12 +195,13 @@ export class AiService {
   async listConfigs(orgId: string) {
     await this.ensureOrganization(orgId)
 
-    const savedRows = await this.prisma.aiProviderConfig.findMany({
-      where: { organizationId: orgId },
-      orderBy: { updatedAt: 'desc' },
-    })
+    const savedRows: AiProviderConfig[] =
+      await this.prisma.aiProviderConfig.findMany({
+        where: { organizationId: orgId },
+        orderBy: { updatedAt: 'desc' },
+      })
 
-    const savedByProvider = new Map(
+    const savedByProvider = new Map<AiProvider, AiProviderConfig>(
       savedRows.map((row) => [this.toDtoProvider(row.provider), row]),
     )
 
@@ -259,14 +248,15 @@ export class AiService {
 
     const prismaProvider = this.toPrismaProvider(dto.provider)
 
-    const existing = await this.prisma.aiProviderConfig.findUnique({
-      where: {
-        organizationId_provider: {
-          organizationId: orgId,
-          provider: prismaProvider,
+    const existing: AiProviderConfig | null =
+      await this.prisma.aiProviderConfig.findUnique({
+        where: {
+          organizationId_provider: {
+            organizationId: orgId,
+            provider: prismaProvider,
+          },
         },
-      },
-    })
+      })
 
     const trimmedKey = dto.apiKey?.trim()
     let encryptedKey = existing?.encryptedKey ?? null
@@ -287,46 +277,48 @@ export class AiService {
     const maxTokens = dto.maxTokens ?? existing?.maxTokens ?? 2048
     const isActive = dto.isActive ?? true
 
-    const saved = await this.prisma.$transaction(async (tx) => {
-      if (isActive) {
-        await tx.aiProviderConfig.updateMany({
-          where: {
-            organizationId: orgId,
-            provider: { not: prismaProvider },
-          },
-          data: { isActive: false },
-        })
-      }
+    const saved: AiProviderConfig = await this.prisma.$transaction(
+      async (tx: Prisma.TransactionClient) => {
+        if (isActive) {
+          await tx.aiProviderConfig.updateMany({
+            where: {
+              organizationId: orgId,
+              provider: { not: prismaProvider },
+            },
+            data: { isActive: false },
+          })
+        }
 
-      return tx.aiProviderConfig.upsert({
-        where: {
-          organizationId_provider: {
+        return tx.aiProviderConfig.upsert({
+          where: {
+            organizationId_provider: {
+              organizationId: orgId,
+              provider: prismaProvider,
+            },
+          },
+          create: {
             organizationId: orgId,
             provider: prismaProvider,
+            model,
+            encryptedKey,
+            keyHint,
+            systemPrompt,
+            temperature,
+            maxTokens,
+            isActive,
           },
-        },
-        create: {
-          organizationId: orgId,
-          provider: prismaProvider,
-          model,
-          encryptedKey,
-          keyHint,
-          systemPrompt,
-          temperature,
-          maxTokens,
-          isActive,
-        },
-        update: {
-          model,
-          encryptedKey,
-          keyHint,
-          systemPrompt,
-          temperature,
-          maxTokens,
-          isActive,
-        },
-      })
-    })
+          update: {
+            model,
+            encryptedKey,
+            keyHint,
+            systemPrompt,
+            temperature,
+            maxTokens,
+            isActive,
+          },
+        })
+      },
+    )
 
     await this.audit.record({
       organizationId: orgId,
@@ -351,14 +343,15 @@ export class AiService {
     this.getProviderCatalog(provider)
     const prismaProvider = this.toPrismaProvider(provider)
 
-    const existing = await this.prisma.aiProviderConfig.findUnique({
-      where: {
-        organizationId_provider: {
-          organizationId: orgId,
-          provider: prismaProvider,
+    const existing: AiProviderConfig | null =
+      await this.prisma.aiProviderConfig.findUnique({
+        where: {
+          organizationId_provider: {
+            organizationId: orgId,
+            provider: prismaProvider,
+          },
         },
-      },
-    })
+      })
 
     if (!existing) {
       throw new NotFoundException(
@@ -385,10 +378,11 @@ export class AiService {
   private async resolveExecutionContext(orgId: string, dto: GenerateAiDto) {
     await this.ensureOrganization(orgId)
 
-    const allConfigs = await this.prisma.aiProviderConfig.findMany({
-      where: { organizationId: orgId },
-      orderBy: { updatedAt: 'desc' },
-    })
+    const allConfigs: AiProviderConfig[] =
+      await this.prisma.aiProviderConfig.findMany({
+        where: { organizationId: orgId },
+        orderBy: { updatedAt: 'desc' },
+      })
 
     const activeConfig = allConfigs.find((c) => c.isActive) ?? allConfigs[0]
     const provider: AiProvider =
