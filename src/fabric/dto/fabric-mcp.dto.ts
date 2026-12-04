@@ -72,7 +72,7 @@ export class UpsertFabricConfigDto {
   pbiWorkspaceId?: string
 
   @ApiPropertyOptional({
-    description: 'Power BI Dataset / Semantic Model ID (PBI_DATASET_ID).',
+    description: 'Power BI Semantic Model / Dataset ID (PBI_DATASET_ID).',
   })
   @IsOptional()
   @IsString()
@@ -123,7 +123,7 @@ export class FabricMcpRequestDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional Microsoft Entra ID / Fabric user or delegated access token override.',
+      'Delegated Microsoft Entra ID / Power BI / Fabric access token override.',
   })
   @IsOptional()
   @IsString()
@@ -140,6 +140,7 @@ export class FabricMcpRequestDto {
 
   @ApiPropertyOptional({
     description: 'Optional TMDL version id selected for semantic context.',
+    example: 'enriched',
   })
   @IsOptional()
   @IsString()
@@ -150,7 +151,7 @@ export class FabricMcpRequestDto {
 export class CallFabricToolDto {
   @ApiProperty({
     description:
-      'MCP tool name exposed by the Fabric Power BI MCP endpoint (e.g., ExecuteQuery, GetSemanticModelSchema, execute_dax, list_workspaces).',
+      'MCP tool name exposed by the Fabric Power BI MCP endpoint (e.g., ExecuteQuery, GetSemanticModelSchema).',
     example: 'ExecuteQuery',
   })
   @IsString()
@@ -160,7 +161,7 @@ export class CallFabricToolDto {
 
   @ApiPropertyOptional({
     description:
-      'Arguments payload passed to the MCP tool (supports semanticModelId, datasetId, daxQuery, etc.).',
+      'Arguments payload passed to the MCP tool (supports semanticModelId, daxQuery, etc.).',
     example: {
       semanticModelId: '00000000-0000-0000-0000-000000000000',
       daxQuery: 'EVALUATE ROW("TotalSales", 100)',
@@ -172,7 +173,7 @@ export class CallFabricToolDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional Microsoft Entra ID / Fabric user or delegated access token override.',
+      'Delegated Microsoft Entra ID / Power BI / Fabric access token override.',
   })
   @IsOptional()
   @IsString()
@@ -189,6 +190,7 @@ export class CallFabricToolDto {
 
   @ApiPropertyOptional({
     description: 'Optional TMDL version id selected for semantic context.',
+    example: 'enriched',
   })
   @IsOptional()
   @IsString()
@@ -199,7 +201,7 @@ export class CallFabricToolDto {
 export class FabricHealthQueryDto {
   @ApiPropertyOptional({
     description:
-      'Whether to perform a live JSON-RPC ping against the MCP endpoint.',
+      'Whether to probe MCP connection readiness for the organization.',
     default: true,
   })
   @IsOptional()

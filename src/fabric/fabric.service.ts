@@ -50,6 +50,7 @@ type ResolvedFabricSettings = {
   mcpEndpoint: string
   queryTool: string
   schemaTool: string
+  oauthScope: string
   entraClientId: string | null
   entraClientSecret: string | null
   entraTenantId: string | null
@@ -74,6 +75,7 @@ export class FabricService {
   private readonly defaultMcpEndpoint: string
   private readonly defaultQueryTool: string
   private readonly defaultSchemaTool: string
+  private readonly defaultOauthScope: string
   private readonly requestTimeoutMs: number
   private readonly encryptionKey: Buffer
   private readonly tokenCache = new Map<string, CachedToken>()
@@ -97,6 +99,11 @@ export class FabricService {
     this.defaultSchemaTool =
       this.config.get<string>('PBI_MCP_SCHEMA_TOOL')?.trim() ||
       DEFAULT_PBI_MCP_SCHEMA_TOOL
+
+    this.defaultOauthScope =
+      this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
+      this.config.get<string>('PBI_MCP_SCOPE')?.trim() ||
+      DEFAULT_FABRIC_SCOPE
 
     const timeoutRaw = Number(
       this.config.get<string>('FABRIC_MCP_TIMEOUT_MS') ??
@@ -220,6 +227,7 @@ export class FabricService {
         mcpEndpoint: this.defaultMcpEndpoint,
         queryTool: this.defaultQueryTool,
         schemaTool: this.defaultSchemaTool,
+        oauthScope: this.defaultOauthScope,
         isActive: true,
       }
     }
@@ -254,6 +262,7 @@ export class FabricService {
       mcpEndpoint: record.mcpEndpoint || this.defaultMcpEndpoint,
       queryTool: this.defaultQueryTool,
       schemaTool: this.defaultSchemaTool,
+      oauthScope: this.defaultOauthScope,
       isActive: record.isActive,
       updatedAt: record.updatedAt,
     }
@@ -401,6 +410,7 @@ export class FabricService {
         ).replace(/\/+$/, ''),
         queryTool: this.defaultQueryTool,
         schemaTool: this.defaultSchemaTool,
+        oauthScope: this.defaultOauthScope,
         entraClientId:
           this.decryptValue(dbConfig.entraClientId) ??
           this.config.get<string>('ENTRA_CLIENT_ID') ??
@@ -446,6 +456,7 @@ export class FabricService {
       mcpEndpoint: this.defaultMcpEndpoint,
       queryTool: this.defaultQueryTool,
       schemaTool: this.defaultSchemaTool,
+      oauthScope: this.defaultOauthScope,
       entraClientId: this.config.get<string>('ENTRA_CLIENT_ID') ?? null,
       entraClientSecret: this.config.get<string>('ENTRA_CLIENT_SECRET') ?? null,
       entraTenantId: this.config.get<string>('ENTRA_TENANT_ID') ?? null,
@@ -478,15 +489,10 @@ export class FabricService {
         tenantId,
       )}/oauth2/v2.0/token`
 
-      const scope =
-        this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
-        this.config.get<string>('PBI_MCP_SCOPE')?.trim() ||
-        DEFAULT_FABRIC_SCOPE
-
       const formBody = new URLSearchParams({
         client_id: clientId,
         client_secret: clientSecret,
-        scope,
+        scope: settings.oauthScope,
         grant_type: 'client_credentials',
       })
 
@@ -517,6 +523,7 @@ export class FabricService {
               payload?.error ||
               `Microsoft Entra ID token request failed with status ${res.status}.`,
             status: res.status,
+            details: payload,
           })
         }
 
@@ -596,15 +603,8 @@ export class FabricService {
     }
 
     const modelId = settings.pbiDatasetId ?? undefined
-    if (modelId) {
-      if (!args.semanticModelId && !args.datasetId) {
-        args.semanticModelId = modelId
-        args.datasetId = modelId
-      } else if (!args.semanticModelId && typeof args.datasetId === 'string') {
-        args.semanticModelId = args.datasetId
-      } else if (!args.datasetId && typeof args.semanticModelId === 'string') {
-        args.datasetId = args.semanticModelId
-      }
+    if (modelId && !args.semanticModelId && !args.datasetId) {
+      args.semanticModelId = modelId
     }
 
     return {
@@ -673,12 +673,20 @@ export class FabricService {
       }
 
       if (!response.ok) {
+        const wwwAuthenticate = response.headers.get('www-authenticate')
         this.logger.warn(
+          {
+            orgId,
+            status: response.status,
+            wwwAuthenticate,
+            details: parsedBody,
+          },
           `Fabric Power BI MCP responded with HTTP ${response.status} for org ${orgId}`,
         )
         throw new BadGatewayException({
           message: `Fabric Power BI MCP request failed with status ${response.status}.`,
           status: response.status,
+          ...(wwwAuthenticate ? { wwwAuthenticate } : {}),
           details: parsedBody,
         })
       }
@@ -693,7 +701,6 @@ export class FabricService {
           method: dto.method.trim(),
           workspaceId: workspaceId ?? null,
           semanticModelId: settings.pbiDatasetId ?? null,
-          datasetId: settings.pbiDatasetId ?? null,
           tmdlVersion: dto.tmdlVersion?.trim() ?? null,
         },
       })
@@ -796,6 +803,7 @@ export class FabricService {
       endpoint: settings.mcpEndpoint,
       queryTool: settings.queryTool,
       schemaTool: settings.schemaTool,
+      oauthScope: settings.oauthScope,
       configSource: settings.source,
       hasDefaultToken: hasServicePrincipal || hasStaticToken,
       hasServicePrincipal,
