@@ -58,30 +58,30 @@ model Organization {
 }
 
 model FabricIntegrationConfig {
-  id                     String       @id @default(uuid(7))
-  organizationId         String       @unique
-  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  id                    String       @id @default(uuid(7))
+  organizationId        String       @unique
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
-  // Encrypted at application layer (AES-256-GCM) before persistence
-  entraClientId          String?
-  entraClientSecret      String?
-  entraClientSecretHint  String?
-  entraTenantId          String?
-  entraRedirectUri       String?
+  // Encrypted at application layer (AES-256-GCM) before persistence.
+  entraClientId         String?
+  entraClientSecret     String?
+  entraClientSecretHint String?
+  entraTenantId         String?
+  entraRedirectUri      String?
 
-  // Encrypted at application layer (AES-256-GCM) before persistence
-  pbiTenantId            String?
-  pbiClientId            String?
-  pbiClientSecret        String?
-  pbiClientSecretHint    String?
-  pbiWorkspaceId         String?
-  pbiDatasetId           String?
+  // Encrypted at application layer (AES-256-GCM) before persistence.
+  pbiTenantId           String?
+  pbiClientId           String?
+  pbiClientSecret       String?
+  pbiClientSecretHint   String?
+  pbiWorkspaceId        String?
+  pbiDatasetId          String?
 
-  mcpEndpoint            String?
-  isActive               Boolean      @default(true)
+  mcpEndpoint           String?
+  isActive              Boolean      @default(true)
 
-  createdAt              DateTime     @default(now())
-  updatedAt              DateTime     @updatedAt
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
 
   @@map("fabric_integration_configs")
 }
@@ -153,9 +153,10 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  memberships        Membership[]
-  auditLogs          AuditLog[]
+  memberships         Membership[]
+  auditLogs           AuditLog[]
   microsoftIdentities MicrosoftIdentity[]
+  microsoftOAuthTokens MicrosoftOAuthToken[]
 
   @@map("users")
 }
@@ -175,6 +176,21 @@ model MicrosoftIdentity {
   @@unique([tenantId, microsoftObjectId])
   @@index([userId])
   @@map("microsoft_identities")
+}
+
+model MicrosoftOAuthToken {
+  id                  String   @id @default(uuid(7))
+  userId              String
+  tenantId            String
+  encryptedTokenCache String
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantId])
+  @@index([tenantId])
+  @@map("microsoft_oauth_tokens")
 }
 
 model Membership {
