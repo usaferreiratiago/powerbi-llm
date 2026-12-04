@@ -1,12 +1,21 @@
-import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { LoginDto, RegisterDto } from './dto/auth.dto';
 
-const slugify = (s: string) =>
-  s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+const slugify = (value: string): string =>
+  value
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
 
 @Injectable()
 export class AuthService {
@@ -16,10 +25,15 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto) {
-    const email = dto.email.toLowerCase();
-    if (await this.prisma.user.findUnique({ where: { email } })) {
+    const email = dto.email.toLowerCase().trim();
+    const existing = await this.prisma.user.findUnique({ where: { email } });
+
+    if (existing) {
       throw new ConflictException('Email already registered');
     }
+
+    const orgSlug = `${slugify(dto.organizationName) || 'org'}-${randomBytes(3).toString('hex')}`;
+
     const user = await this.prisma.user.create({
       data: {
         email,
@@ -31,7 +45,7 @@ export class AuthService {
             organization: {
               create: {
                 name: dto.organizationName,
-                slug: `${slugify(dto.organizationName) || 'org'}-${randomBytes(3).toString('hex')}`,
+                slug: orgSlug,
               },
             },
           },
@@ -39,16 +53,26 @@ export class AuthService {
       },
       include: { memberships: true },
     });
+
     return {
       ...this.token(user.id, user.email),
-      organizationId: user.memberships[0].organizationId,
+      organizationId: user.memberships[0]?.organizationId ?? null,
     };
   }
 
   async login(dto: LoginDto) {
-    const user = await this.prisma.user.findUnique({ where: { email: dto.email.toLowerCase() } });
-    const ok = user && (await argon2.verify(user.passwordHash, dto.password));
-    if (!user || !ok) throw new UnauthorizedException('Invalid credentials');
+    const email = dto.email.toLowerCase().trim();
+    const user = await this.prisma.user.findUnique({ where: { email } });
+
+    if (!user || !user.passwordHash) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    const isValidPassword = await argon2.verify(user.passwordHash, dto.password);
+    if (!isValidPassword) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
     return this.token(user.id, user.email);
   }
 
@@ -56,8 +80,21 @@ export class AuthService {
     return this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
       select: {
-        id: true, email: true, name: true,
-        memberships: { select: { role: true, organization: { select: { id: true, name: true, slug: true } } } },
+        id: true,
+        email: true,
+        name: true,
+        memberships: {
+          select: {
+            role: true,
+            organization: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+              },
+            },
+          },
+        },
       },
     });
   }
