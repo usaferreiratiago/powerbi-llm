@@ -90,7 +90,7 @@ export class FabricService {
       this.config.get<string>('PBI_MCP_URL') ??
       DEFAULT_FABRIC_POWERBI_MCP_URL
 
-    this.defaultMcpEndpoint = configuredUrl.replace(/\/+$/, '')
+    this.defaultMcpEndpoint = configuredUrl.trim().replace(/\/+$/, '')
 
     this.defaultQueryTool =
       this.config.get<string>('PBI_MCP_QUERY_TOOL')?.trim() ||
@@ -129,6 +129,11 @@ export class FabricService {
     }
 
     this.encryptionKey = createHash('sha256').update(secretSeed).digest()
+  }
+
+  private normalizeEndpointUrl(endpoint: string | null | undefined): string {
+    const trimmed = endpoint?.trim().replace(/\/+$/, '')
+    return trimmed || this.defaultMcpEndpoint
   }
 
   private encryptValue(plainText: string | null | undefined): string | null {
@@ -259,7 +264,7 @@ export class FabricService {
         this.buildSecretHint(this.decryptValue(record.pbiClientSecret)),
       pbiWorkspaceId,
       pbiDatasetId,
-      mcpEndpoint: record.mcpEndpoint || this.defaultMcpEndpoint,
+      mcpEndpoint: this.normalizeEndpointUrl(record.mcpEndpoint),
       queryTool: this.defaultQueryTool,
       schemaTool: this.defaultSchemaTool,
       oauthScope: this.defaultOauthScope,
@@ -321,6 +326,11 @@ export class FabricService {
         ? this.encryptValue(dto.pbiDatasetId)
         : (existing?.pbiDatasetId ?? null)
 
+    const normalizedEndpoint =
+      dto.mcpEndpoint !== undefined
+        ? this.normalizeEndpointUrl(dto.mcpEndpoint)
+        : this.normalizeEndpointUrl(existing?.mcpEndpoint)
+
     const saved = await this.prisma.fabricIntegrationConfig.upsert({
       where: { organizationId: orgId },
       create: {
@@ -337,7 +347,7 @@ export class FabricService {
         pbiClientSecretHint: nextPbiClientSecretHint,
         pbiWorkspaceId: nextPbiWorkspaceId,
         pbiDatasetId: nextPbiDatasetId,
-        mcpEndpoint: dto.mcpEndpoint?.trim() || this.defaultMcpEndpoint,
+        mcpEndpoint: normalizedEndpoint,
         isActive: dto.isActive ?? true,
       },
       update: {
@@ -355,11 +365,7 @@ export class FabricService {
         pbiWorkspaceId: nextPbiWorkspaceId,
         pbiDatasetId: nextPbiDatasetId,
         ...(dto.mcpEndpoint !== undefined
-          ? {
-              mcpEndpoint:
-                dto.mcpEndpoint.trim().replace(/\/+$/, '') ||
-                this.defaultMcpEndpoint,
-            }
+          ? { mcpEndpoint: normalizedEndpoint }
           : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
       },
@@ -402,12 +408,11 @@ export class FabricService {
       }
 
       return {
-        mcpEndpoint: (
+        mcpEndpoint: this.normalizeEndpointUrl(
           dbConfig.mcpEndpoint ||
-          this.config.get<string>('FABRIC_POWERBI_MCP_URL') ||
-          this.config.get<string>('PBI_MCP_URL') ||
-          DEFAULT_FABRIC_POWERBI_MCP_URL
-        ).replace(/\/+$/, ''),
+            this.config.get<string>('FABRIC_POWERBI_MCP_URL') ||
+            this.config.get<string>('PBI_MCP_URL'),
+        ),
         queryTool: this.defaultQueryTool,
         schemaTool: this.defaultSchemaTool,
         oauthScope: this.defaultOauthScope,
@@ -484,12 +489,18 @@ export class FabricService {
   }
 
   private getConfiguredStaticAccessToken(): string | null {
-    return (
-      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
-      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
-      this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim() ||
-      null
-    )
+    const candidates = [
+      this.config.get<string>('PBI_ACCESS_TOKEN'),
+      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN'),
+      this.config.get<string>('MICROSOFT_FABRIC_TOKEN'),
+    ]
+
+    for (const value of candidates) {
+      if (typeof value === 'string' && value.trim().length > 0) {
+        return value.trim()
+      }
+    }
+    return null
   }
 
   private async acquireEntraAccessToken(
