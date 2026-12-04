@@ -21,6 +21,7 @@ import { AiModule } from "./ai/ai.module";
 import { TmdlModule } from "./tmdl/tmdl.module";
 import { DashboardModule } from './dashbaord/dashboard.module';
 import { ChatModule } from './chat/chat.module';
+import { MicrosoftAuthModule } from './auth/microsoft/microsoft-auth.module';
 
 
 
@@ -53,6 +54,7 @@ import { ChatModule } from './chat/chat.module';
     TmdlModule,
     DashboardModule,
     ChatModule,
+    MicrosoftAuthModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
