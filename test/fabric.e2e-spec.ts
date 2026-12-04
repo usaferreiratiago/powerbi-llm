@@ -19,6 +19,7 @@ import {
 } from '@nestjs/common'
 import { ConfigModule } from '@nestjs/config'
 import { Test } from '@nestjs/testing'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import request from 'supertest'
 import { AuditService } from '../src/audit/audit.service'
 import { OrgAccessGuard } from '../src/common/guards/org-access.guard'
@@ -27,12 +28,27 @@ import { FabricModule } from '../src/fabric/fabric.module'
 import { FabricService } from '../src/fabric/fabric.service'
 import { PrismaService } from '../src/prisma/prisma.service'
 
-type AsyncMock = jest.Mock<() => Promise<unknown>>
+type AsyncMock = jest.Mock<(...args: never[]) => Promise<unknown>>
+type FetchMock = jest.Mock<
+  (input: string | URL | Request, init?: RequestInit) => Promise<unknown>
+>
+
+function makeEncryptedTestValue(plainText: string, seed: string): string {
+  const key = createHash('sha256').update(seed).digest()
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const encrypted = Buffer.concat([
+    cipher.update(plainText, 'utf8'),
+    cipher.final(),
+  ])
+  const authTag = cipher.getAuthTag()
+  return `enc:v1:${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`
+}
 
 describe('Fabric Power BI MCP endpoints (e2e)', () => {
   let app: INestApplication
   let originalFetch: typeof global.fetch
-  let fetchMock: AsyncMock
+  let fetchMock: FetchMock
   let auditRecordMock: AsyncMock
   let semanticModelCountMock: AsyncMock
   let fabricConfigFindUniqueMock: AsyncMock
@@ -40,6 +56,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
   const orgId = '01a22c59-0b0a-7139-9a14-3603e1deac61'
   const actorId = 'user-123e4567-e89b-12d3-a456-426614174000'
+  const encryptionSeed = 'e2e-fabric-encryption-seed'
 
   const createTestApp = async () => {
     const moduleRef = await Test.createTestingModule({
@@ -116,6 +133,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       'https://api.fabric.microsoft.com/v1/mcp/powerbi'
     process.env.FABRIC_MCP_ACCESS_TOKEN = 'env-fabric-bearer-token'
     process.env.FABRIC_MCP_TIMEOUT_MS = '5000'
+    process.env.FABRIC_ENCRYPTION_KEY = encryptionSeed
 
     fetchMock = jest.fn()
     global.fetch = fetchMock as unknown as typeof global.fetch
@@ -128,6 +146,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
     delete process.env.FABRIC_POWERBI_MCP_URL
     delete process.env.FABRIC_MCP_ACCESS_TOKEN
     delete process.env.FABRIC_MCP_TIMEOUT_MS
+    delete process.env.FABRIC_ENCRYPTION_KEY
   })
 
   describe('GET /api/v1/organizations/:orgId/fabric/status', () => {
@@ -184,17 +203,26 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         .mockResolvedValueOnce({
           id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
           organizationId: orgId,
-          entraClientId: 'enc:v1:iv:tag:cipher',
-          entraClientSecret: 'enc:v1:iv:tag:cipher',
+          entraClientId: makeEncryptedTestValue(
+            'entra-client-id',
+            encryptionSeed,
+          ),
+          entraClientSecret: makeEncryptedTestValue(
+            'entra-secret1',
+            encryptionSeed,
+          ),
           entraClientSecretHint: '••••ret1',
-          entraTenantId: 'enc:v1:iv:tag:cipher',
+          entraTenantId: makeEncryptedTestValue(
+            'entra-tenant-id',
+            encryptionSeed,
+          ),
           entraRedirectUri: 'http://localhost:53100/callback',
-          pbiTenantId: 'enc:v1:iv:tag:cipher',
-          pbiClientId: 'enc:v1:iv:tag:cipher',
-          pbiClientSecret: 'enc:v1:iv:tag:cipher',
+          pbiTenantId: makeEncryptedTestValue('pbi-tenant-id', encryptionSeed),
+          pbiClientId: makeEncryptedTestValue('pbi-client-id', encryptionSeed),
+          pbiClientSecret: makeEncryptedTestValue('pbi-secret2', encryptionSeed),
           pbiClientSecretHint: '••••ret2',
-          pbiWorkspaceId: 'enc:v1:iv:tag:cipher',
-          pbiDatasetId: 'enc:v1:iv:tag:cipher',
+          pbiWorkspaceId: makeEncryptedTestValue('ws-123', encryptionSeed),
+          pbiDatasetId: makeEncryptedTestValue('ds-456', encryptionSeed),
           mcpEndpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
           isActive: true,
           updatedAt: new Date().toISOString(),
@@ -217,6 +245,8 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       expect(fabricConfigUpsertMock).toHaveBeenCalledTimes(1)
       expect(response.body.configured).toBe(true)
       expect(response.body.source).toBe('database')
+      expect(response.body.entraClientId).toBe('entra-client-id')
+      expect(response.body.pbiWorkspaceId).toBe('ws-123')
       expect(auditRecordMock).toHaveBeenCalledWith(
         expect.objectContaining({
           organizationId: orgId,
@@ -255,18 +285,15 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         .expect(200)
 
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      const [calledUrl, calledInit] = fetchMock.mock.calls[0] as unknown as [
-        string,
-        RequestInit,
-      ]
+      const [calledUrl, calledInit] = fetchMock.mock.calls[0]
       expect(calledUrl).toBe('https://api.fabric.microsoft.com/v1/mcp/powerbi')
-      expect(calledInit.method).toBe('POST')
+      expect(calledInit?.method).toBe('POST')
 
-      const headers = calledInit.headers as Record<string, string>
+      const headers = calledInit?.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer env-fabric-bearer-token')
       expect(headers['x-ms-workspace-id']).toBe('ws-123')
 
-      const body = JSON.parse(String(calledInit.body))
+      const body = JSON.parse(String(calledInit?.body))
       expect(body.jsonrpc).toBe('2.0')
       expect(body.method).toBe('tools/list')
 
@@ -309,11 +336,11 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         })
         .expect(200)
 
-      const [, calledInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-      const headers = calledInit.headers as Record<string, string>
+      const [, calledInit] = fetchMock.mock.calls[0]
+      const headers = calledInit?.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer override-fabric-token')
 
-      const body = JSON.parse(String(calledInit.body))
+      const body = JSON.parse(String(calledInit?.body))
       expect(body.method).toBe('tools/call')
       expect(body.params).toEqual({
         name: 'execute_dax',
