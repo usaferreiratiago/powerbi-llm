@@ -10,7 +10,7 @@ import {
 } from '@azure/msal-node';
 
 import { PrismaService } from '../../prisma/prisma.service';
-import { EncryptionService } from '../../security/encryption.service';
+import { EncryptionService } from '../../common/security/encryption.service';
 
 @Injectable()
 export class MicrosoftTokenService {
