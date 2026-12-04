@@ -1,3 +1,4 @@
+
 generator client {
   provider            = "prisma-client"
   output              = "../src/generated/prisma"
@@ -152,10 +153,28 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  memberships Membership[]
-  auditLogs   AuditLog[]
+  memberships        Membership[]
+  auditLogs          AuditLog[]
+  microsoftIdentities MicrosoftIdentity[]
 
   @@map("users")
+}
+
+model MicrosoftIdentity {
+  id                String   @id @default(uuid(7))
+  userId            String
+  tenantId          String
+  microsoftObjectId String
+  email             String?
+  displayName       String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, microsoftObjectId])
+  @@index([userId])
+  @@map("microsoft_identities")
 }
 
 model Membership {
