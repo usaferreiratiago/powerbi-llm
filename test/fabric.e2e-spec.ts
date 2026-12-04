@@ -165,11 +165,14 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       expect(response.body).toEqual({
         organizationId: orgId,
         endpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
+        queryTool: 'ExecuteQuery',
+        schemaTool: 'GetSemanticModelSchema',
         configSource: 'environment',
         hasDefaultToken: true,
         hasServicePrincipal: false,
         pbiWorkspaceId: null,
         pbiDatasetId: null,
+        semanticModelId: null,
         semanticModelCount: 3,
         probeRequested: true,
       })
@@ -193,6 +196,8 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         configured: false,
         source: 'environment',
         mcpEndpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
+        queryTool: 'ExecuteQuery',
+        schemaTool: 'GetSemanticModelSchema',
         isActive: true,
       })
     })
@@ -270,10 +275,10 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
             result: {
               tools: [
                 {
-                  name: 'list_workspaces',
-                  description: 'List Power BI workspaces',
+                  name: 'GetSemanticModelSchema',
+                  description: 'Fetch semantic model schema',
                 },
-                { name: 'execute_dax', description: 'Run DAX query' },
+                { name: 'ExecuteQuery', description: 'Run DAX query' },
               ],
             },
           }),
@@ -281,7 +286,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
 
       const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/list`)
-        .send({ workspaceId: 'ws-123' })
+        .send({ workspaceId: 'ws-123', tmdlVersion: 'enriched' })
         .expect(200)
 
       expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -292,6 +297,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       const headers = calledInit?.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer env-fabric-bearer-token')
       expect(headers['x-ms-workspace-id']).toBe('ws-123')
+      expect(headers['x-tmdl-version']).toBe('enriched')
 
       const body = JSON.parse(String(calledInit?.body))
       expect(body.jsonrpc).toBe('2.0')
@@ -310,7 +316,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
   })
 
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/tools/call', () => {
-    it('executes a named MCP tool using request accessToken override when supplied', async () => {
+    it('executes ExecuteQuery using request accessToken override when supplied', async () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
@@ -327,24 +333,27 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/call`)
         .send({
-          toolName: 'execute_dax',
+          toolName: 'ExecuteQuery',
           arguments: {
-            datasetId: 'ds-001',
+            semanticModelId: 'ds-001',
             daxQuery: 'EVALUATE ROW("Sales", 12500)',
           },
           accessToken: 'override-fabric-token',
+          tmdlVersion: 'original',
         })
         .expect(200)
 
       const [, calledInit] = fetchMock.mock.calls[0]
       const headers = calledInit?.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer override-fabric-token')
+      expect(headers['x-tmdl-version']).toBe('original')
 
       const body = JSON.parse(String(calledInit?.body))
       expect(body.method).toBe('tools/call')
       expect(body.params).toEqual({
-        name: 'execute_dax',
+        name: 'ExecuteQuery',
         arguments: {
+          semanticModelId: 'ds-001',
           datasetId: 'ds-001',
           daxQuery: 'EVALUATE ROW("Sales", 12500)',
         },
@@ -392,6 +401,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
     it('returns 503 when no Fabric access token or credentials are configured or provided', async () => {
       delete process.env.FABRIC_MCP_ACCESS_TOKEN
       delete process.env.MICROSOFT_FABRIC_TOKEN
+      delete process.env.PBI_ACCESS_TOKEN
 
       const service = app.get(FabricService)
       const controller = app.get(FabricController)
