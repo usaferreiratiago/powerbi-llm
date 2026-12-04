@@ -471,6 +471,27 @@ export class FabricService {
     }
   }
 
+  private isHostedPowerBiConsumptionEndpoint(endpoint: string): boolean {
+    try {
+      const url = new URL(endpoint)
+      return (
+        url.hostname.toLowerCase() === 'api.fabric.microsoft.com' &&
+        url.pathname.replace(/\/+$/, '') === '/v1/mcp/powerbi'
+      )
+    } catch {
+      return false
+    }
+  }
+
+  private getConfiguredStaticAccessToken(): string | null {
+    return (
+      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
+      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
+      this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim() ||
+      null
+    )
+  }
+
   private async acquireEntraAccessToken(
     orgId: string,
     settings: ResolvedFabricSettings,
@@ -478,6 +499,28 @@ export class FabricService {
     const cached = this.tokenCache.get(orgId)
     if (cached && cached.expiresAtMs > Date.now() + 30_000) {
       return cached.token
+    }
+
+    const staticToken = this.getConfiguredStaticAccessToken()
+    const isHostedPowerBiMcp = this.isHostedPowerBiConsumptionEndpoint(
+      settings.mcpEndpoint,
+    )
+
+    // The hosted Power BI Consumption MCP endpoint uses delegated Power BI
+    // permissions on behalf of a signed-in user. A client-credentials token
+    // represents the application itself and is not a substitute for that flow.
+    if (isHostedPowerBiMcp) {
+      if (staticToken) {
+        return staticToken
+      }
+
+      throw new ServiceUnavailableException(
+        'The hosted Power BI MCP endpoint requires a delegated Microsoft Entra user access token. Pass it through accessToken or configure PBI_ACCESS_TOKEN with a valid delegated token. Client-credentials tokens are not supported by this endpoint.',
+      )
+    }
+
+    if (staticToken) {
+      return staticToken
     }
 
     const tenantId = settings.pbiTenantId || settings.entraTenantId
@@ -555,18 +598,9 @@ export class FabricService {
       }
     }
 
-    const staticToken =
-      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
-      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
-      this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim()
-
-    if (!staticToken) {
-      throw new ServiceUnavailableException(
-        'Microsoft Fabric credentials or delegated user access token are not configured. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.',
-      )
-    }
-
-    return staticToken
+    throw new ServiceUnavailableException(
+      'Microsoft Fabric credentials or an access token are not configured. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.',
+    )
   }
 
   private async resolveAccessToken(
@@ -683,8 +717,16 @@ export class FabricService {
           },
           `Fabric Power BI MCP responded with HTTP ${response.status} for org ${orgId}`,
         )
+        const isHostedPowerBiMcp = this.isHostedPowerBiConsumptionEndpoint(
+          settings.mcpEndpoint,
+        )
+        const message =
+          response.status === 401 && isHostedPowerBiMcp
+            ? 'Microsoft Fabric rejected the access token. The hosted Power BI MCP endpoint requires a valid delegated Microsoft Entra user token with the required delegated Power BI permissions. A client-credentials token is not sufficient.'
+            : `Fabric Power BI MCP request failed with status ${response.status}.`
+
         throw new BadGatewayException({
-          message: `Fabric Power BI MCP request failed with status ${response.status}.`,
+          message,
           status: response.status,
           ...(wwwAuthenticate ? { wwwAuthenticate } : {}),
           details: parsedBody,
@@ -792,10 +834,9 @@ export class FabricService {
         (settings.pbiClientSecret || settings.entraClientSecret),
     )
 
-    const hasStaticToken = Boolean(
-      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
-        this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
-        this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim(),
+    const hasStaticToken = Boolean(this.getConfiguredStaticAccessToken())
+    const requiresDelegatedUserToken = this.isHostedPowerBiConsumptionEndpoint(
+      settings.mcpEndpoint,
     )
 
     return {
@@ -805,8 +846,11 @@ export class FabricService {
       schemaTool: settings.schemaTool,
       oauthScope: settings.oauthScope,
       configSource: settings.source,
-      hasDefaultToken: hasServicePrincipal || hasStaticToken,
+      hasDefaultToken:
+        hasStaticToken || (hasServicePrincipal && !requiresDelegatedUserToken),
       hasServicePrincipal,
+      requiresDelegatedUserToken,
+      hasAccessTokenConfigured: hasStaticToken,
       pbiWorkspaceId: settings.pbiWorkspaceId,
       pbiDatasetId: settings.pbiDatasetId,
       semanticModelId: settings.pbiDatasetId,
