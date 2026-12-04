@@ -9,6 +9,17 @@ export const envSchema = z.object({
   DIRECT_URL: z.string().optional(),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
   JWT_TTL_SECONDS: z.coerce.number().default(3600),
+  OAUTH_TOKEN_ENCRYPTION_KEY: z
+    .string()
+    .trim()
+    .min(32, 'OAUTH_TOKEN_ENCRYPTION_KEY must contain at least 32 characters'),
+  FABRIC_POWERBI_MCP_URL: z.string().optional(),
+  PBI_MCP_URL: z.string().optional(),
+  PBI_MCP_SCOPE: z.string().optional(),
+  FABRIC_OAUTH_SCOPE: z.string().optional(),
+  PBI_ACCESS_TOKEN: z.string().optional(),
+  FABRIC_MCP_ACCESS_TOKEN: z.string().optional(),
+  MICROSOFT_FABRIC_TOKEN: z.string().optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -16,7 +27,9 @@ export type Env = z.infer<typeof envSchema>;
 export function validateEnv(config: Record<string, unknown>): Env {
   const parsed = envSchema.safeParse(config);
   if (!parsed.success) {
-    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n');
+    const issues = parsed.error.issues
+      .map((i) => `${i.path.join('.')}: ${i.message}`)
+      .join('\n');
     throw new Error(`Invalid environment variables:\n${issues}`);
   }
   return parsed.data;
