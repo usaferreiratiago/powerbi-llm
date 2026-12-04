@@ -1,4 +1,3 @@
-
 import {
   Injectable,
   InternalServerErrorException,
@@ -17,9 +16,7 @@ export class EncryptionService {
   private readonly key: Buffer;
 
   constructor(private readonly config: ConfigService) {
-    const secret = this.config.get<string>(
-      'OAUTH_TOKEN_ENCRYPTION_KEY',
-    );
+    const secret = this.config.get<string>('OAUTH_TOKEN_ENCRYPTION_KEY')?.trim();
 
     if (!secret || secret.length < 32) {
       throw new Error(
@@ -27,31 +24,20 @@ export class EncryptionService {
       );
     }
 
-    this.key = createHash('sha256')
-      .update(secret, 'utf8')
-      .digest();
+    this.key = createHash('sha256').update(secret, 'utf8').digest();
   }
 
   encrypt(plaintext: string): string {
     if (!plaintext) {
-      throw new InternalServerErrorException(
-        'Cannot encrypt an empty value.',
-      );
+      throw new InternalServerErrorException('Cannot encrypt an empty value.');
     }
 
     const iv = randomBytes(12);
-
-    const cipher = createCipheriv(
-      this.algorithm,
-      this.key,
-      iv,
-    );
-
+    const cipher = createCipheriv(this.algorithm, this.key, iv);
     const encrypted = Buffer.concat([
       cipher.update(plaintext, 'utf8'),
       cipher.final(),
     ]);
-
     const authTag = cipher.getAuthTag();
 
     return [
@@ -71,7 +57,6 @@ export class EncryptionService {
       }
 
       const [, ivHex, authTagHex, encryptedHex] = parts;
-
       const iv = Buffer.from(ivHex, 'hex');
       const authTag = Buffer.from(authTagHex, 'hex');
       const encrypted = Buffer.from(encryptedHex, 'hex');
@@ -84,12 +69,7 @@ export class EncryptionService {
         throw new Error('Invalid encrypted payload.');
       }
 
-      const decipher = createDecipheriv(
-        this.algorithm,
-        this.key,
-        iv,
-      );
-
+      const decipher = createDecipheriv(this.algorithm, this.key, iv);
       decipher.setAuthTag(authTag);
 
       const decrypted = Buffer.concat([
