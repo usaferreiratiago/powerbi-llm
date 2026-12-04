@@ -4,7 +4,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth.module';
 import { PrismaModule } from '../../prisma/prisma.module';
 
-import { EncryptionService } from '../../security/encryption.service';
+import { EncryptionService } from '../../common/security/encryption.service';
 
 import { MicrosoftAuthController } from './microsoft-auth.controller';
 import { MicrosoftAuthService } from './microsoft-auth.service';
