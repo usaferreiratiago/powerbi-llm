@@ -167,6 +167,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         endpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
         queryTool: 'ExecuteQuery',
         schemaTool: 'GetSemanticModelSchema',
+        oauthScope: 'https://api.fabric.microsoft.com/.default',
         configSource: 'environment',
         hasDefaultToken: true,
         hasServicePrincipal: false,
@@ -268,6 +269,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
+        headers: new Headers(),
         text: async () =>
           JSON.stringify({
             jsonrpc: '2.0',
@@ -320,6 +322,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
+        headers: new Headers(),
         text: async () =>
           JSON.stringify({
             jsonrpc: '2.0',
@@ -375,6 +378,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
+        headers: new Headers(),
         text: async () =>
           JSON.stringify({
             jsonrpc: '2.0',
@@ -423,6 +427,9 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       fetchMock.mockImplementation(async () => ({
         ok: false,
         status: 403,
+        headers: new Headers({
+          'www-authenticate': 'Bearer error="insufficient_scope"',
+        }),
         text: async () => JSON.stringify({ error: 'Insufficient privileges' }),
       }))
 
