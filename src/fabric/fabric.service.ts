@@ -24,8 +24,8 @@ import {
 export const DEFAULT_FABRIC_POWERBI_MCP_URL =
   'https://api.fabric.microsoft.com/v1/mcp/powerbi'
 
-export const DEFAULT_FABRIC_SCOPE =
-  'https://api.fabric.microsoft.com/.default'
+export const DEFAULT_PBI_MCP_SCOPE =
+  'https://analysis.windows.net/powerbi/api/.default'
 
 export const DEFAULT_PBI_MCP_QUERY_TOOL = 'ExecuteQuery'
 export const DEFAULT_PBI_MCP_SCHEMA_TOOL = 'GetSemanticModelSchema'
@@ -101,9 +101,9 @@ export class FabricService {
       DEFAULT_PBI_MCP_SCHEMA_TOOL
 
     this.defaultOauthScope =
-      this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
       this.config.get<string>('PBI_MCP_SCOPE')?.trim() ||
-      DEFAULT_FABRIC_SCOPE
+      this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
+      DEFAULT_PBI_MCP_SCOPE
 
     const timeoutRaw = Number(
       this.config.get<string>('FABRIC_MCP_TIMEOUT_MS') ??

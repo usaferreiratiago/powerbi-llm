@@ -123,7 +123,7 @@ export class FabricMcpRequestDto {
 
   @ApiPropertyOptional({
     description:
-      'Delegated Microsoft Entra ID / Power BI / Fabric access token override.',
+      'Delegated Microsoft Entra ID / Power BI access token override (scope: https://analysis.windows.net/powerbi/api/.default).',
   })
   @IsOptional()
   @IsString()
@@ -139,7 +139,7 @@ export class FabricMcpRequestDto {
   workspaceId?: string
 
   @ApiPropertyOptional({
-    description: 'Optional TMDL version id selected for semantic context.',
+    description: 'Optional TMDL version ID selected for semantic context.',
     example: 'enriched',
   })
   @IsOptional()
@@ -173,7 +173,7 @@ export class CallFabricToolDto {
 
   @ApiPropertyOptional({
     description:
-      'Delegated Microsoft Entra ID / Power BI / Fabric access token override.',
+      'Delegated Microsoft Entra ID / Power BI access token override (scope: https://analysis.windows.net/powerbi/api/.default).',
   })
   @IsOptional()
   @IsString()
@@ -189,7 +189,7 @@ export class CallFabricToolDto {
   workspaceId?: string
 
   @ApiPropertyOptional({
-    description: 'Optional TMDL version id selected for semantic context.',
+    description: 'Optional TMDL version ID selected for semantic context.',
     example: 'enriched',
   })
   @IsOptional()
