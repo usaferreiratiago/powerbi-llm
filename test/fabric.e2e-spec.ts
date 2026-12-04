@@ -27,38 +27,21 @@ import { FabricModule } from '../src/fabric/fabric.module'
 import { FabricService } from '../src/fabric/fabric.service'
 import { PrismaService } from '../src/prisma/prisma.service'
 
+type AsyncMock = jest.Mock<() => Promise<unknown>>
+
 describe('Fabric Power BI MCP endpoints (e2e)', () => {
   let app: INestApplication
   let originalFetch: typeof global.fetch
-  let fetchMock: jest.Mock
-  let auditRecordMock: jest.Mock
-  let semanticModelCountMock: jest.Mock
+  let fetchMock: AsyncMock
+  let auditRecordMock: AsyncMock
+  let semanticModelCountMock: AsyncMock
+  let fabricConfigFindUniqueMock: AsyncMock
+  let fabricConfigUpsertMock: AsyncMock
 
   const orgId = '01a22c59-0b0a-7139-9a14-3603e1deac61'
   const actorId = 'user-123e4567-e89b-12d3-a456-426614174000'
 
-  beforeAll(() => {
-    originalFetch = global.fetch
-  })
-
-  afterAll(() => {
-    global.fetch = originalFetch
-  })
-
-  beforeEach(async () => {
-    jest.clearAllMocks()
-
-    auditRecordMock = jest.fn(async () => undefined)
-    semanticModelCountMock = jest.fn(async () => 3)
-
-    process.env.FABRIC_POWERBI_MCP_URL =
-      'https://api.fabric.microsoft.com/v1/mcp/powerbi'
-    process.env.FABRIC_MCP_ACCESS_TOKEN = 'env-fabric-bearer-token'
-    process.env.FABRIC_MCP_TIMEOUT_MS = '5000'
-
-    fetchMock = jest.fn()
-    global.fetch = fetchMock as unknown as typeof global.fetch
-
+  const createTestApp = async () => {
     const moduleRef = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({
@@ -72,6 +55,10 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       .useValue({
         semanticModel: {
           count: semanticModelCountMock,
+        },
+        fabricIntegrationConfig: {
+          findUnique: fabricConfigFindUniqueMock,
+          upsert: fabricConfigUpsertMock,
         },
       })
       .overrideProvider(AuditService)
@@ -88,13 +75,13 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       })
       .compile()
 
-    app = moduleRef.createNestApplication()
-    app.setGlobalPrefix('api')
-    app.enableVersioning({
+    const nestApp = moduleRef.createNestApplication()
+    nestApp.setGlobalPrefix('api')
+    nestApp.enableVersioning({
       type: VersioningType.URI,
       defaultVersion: '1',
     })
-    app.useGlobalPipes(
+    nestApp.useGlobalPipes(
       new ValidationPipe({
         whitelist: true,
         transform: true,
@@ -102,7 +89,38 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       }),
     )
 
-    await app.init()
+    await nestApp.init()
+    return nestApp
+  }
+
+  beforeAll(() => {
+    originalFetch = global.fetch
+  })
+
+  afterAll(() => {
+    global.fetch = originalFetch
+  })
+
+  beforeEach(async () => {
+    jest.clearAllMocks()
+
+    auditRecordMock = jest.fn(async () => undefined)
+    semanticModelCountMock = jest.fn(async () => 3)
+    fabricConfigFindUniqueMock = jest.fn(async () => null)
+    fabricConfigUpsertMock = jest.fn(async () => ({
+      id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
+      organizationId: orgId,
+    }))
+
+    process.env.FABRIC_POWERBI_MCP_URL =
+      'https://api.fabric.microsoft.com/v1/mcp/powerbi'
+    process.env.FABRIC_MCP_ACCESS_TOKEN = 'env-fabric-bearer-token'
+    process.env.FABRIC_MCP_TIMEOUT_MS = '5000'
+
+    fetchMock = jest.fn()
+    global.fetch = fetchMock as unknown as typeof global.fetch
+
+    app = await createTestApp()
   })
 
   afterEach(async () => {
@@ -122,10 +140,17 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       expect(semanticModelCountMock).toHaveBeenCalledWith({
         where: { organizationId: orgId },
       })
+      expect(fabricConfigFindUniqueMock).toHaveBeenCalledWith({
+        where: { organizationId: orgId },
+      })
       expect(response.body).toEqual({
         organizationId: orgId,
         endpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
+        configSource: 'environment',
         hasDefaultToken: true,
+        hasServicePrincipal: false,
+        pbiWorkspaceId: null,
+        pbiDatasetId: null,
         semanticModelCount: 3,
         probeRequested: true,
       })
@@ -135,6 +160,71 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       await request(app.getHttpServer())
         .get('/api/v1/organizations/not-a-uuid/fabric/status')
         .expect(400)
+    })
+  })
+
+  describe('GET & PUT /api/v1/organizations/:orgId/fabric/config', () => {
+    it('returns default environment-backed Fabric configuration when no DB row exists', async () => {
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/organizations/${orgId}/fabric/config`)
+        .expect(200)
+
+      expect(response.body).toMatchObject({
+        organizationId: orgId,
+        configured: false,
+        source: 'environment',
+        mcpEndpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
+        isActive: true,
+      })
+    })
+
+    it('upserts Entra ID and Power BI configuration and records an audit log', async () => {
+      fabricConfigFindUniqueMock
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
+          organizationId: orgId,
+          entraClientId: 'enc:v1:iv:tag:cipher',
+          entraClientSecret: 'enc:v1:iv:tag:cipher',
+          entraClientSecretHint: '••••ret1',
+          entraTenantId: 'enc:v1:iv:tag:cipher',
+          entraRedirectUri: 'http://localhost:53100/callback',
+          pbiTenantId: 'enc:v1:iv:tag:cipher',
+          pbiClientId: 'enc:v1:iv:tag:cipher',
+          pbiClientSecret: 'enc:v1:iv:tag:cipher',
+          pbiClientSecretHint: '••••ret2',
+          pbiWorkspaceId: 'enc:v1:iv:tag:cipher',
+          pbiDatasetId: 'enc:v1:iv:tag:cipher',
+          mcpEndpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
+          isActive: true,
+          updatedAt: new Date().toISOString(),
+        })
+
+      const response = await request(app.getHttpServer())
+        .put(`/api/v1/organizations/${orgId}/fabric/config`)
+        .send({
+          entraClientId: 'entra-client-id',
+          entraClientSecret: 'entra-secret1',
+          entraTenantId: 'entra-tenant-id',
+          pbiTenantId: 'pbi-tenant-id',
+          pbiClientId: 'pbi-client-id',
+          pbiClientSecret: 'pbi-secret2',
+          pbiWorkspaceId: 'ws-123',
+          pbiDatasetId: 'ds-456',
+        })
+        .expect(200)
+
+      expect(fabricConfigUpsertMock).toHaveBeenCalledTimes(1)
+      expect(response.body.configured).toBe(true)
+      expect(response.body.source).toBe('database')
+      expect(auditRecordMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId: orgId,
+          actorId,
+          action: 'fabric.config.upsert',
+          entity: 'fabric_integration_config',
+        }),
+      )
     })
   })
 
@@ -149,7 +239,10 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
             id: 'req_1',
             result: {
               tools: [
-                { name: 'list_workspaces', description: 'List Power BI workspaces' },
+                {
+                  name: 'list_workspaces',
+                  description: 'List Power BI workspaces',
+                },
                 { name: 'execute_dax', description: 'Run DAX query' },
               ],
             },
@@ -162,7 +255,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         .expect(200)
 
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      const [calledUrl, calledInit] = fetchMock.mock.calls[0] as [
+      const [calledUrl, calledInit] = fetchMock.mock.calls[0] as unknown as [
         string,
         RequestInit,
       ]
@@ -216,7 +309,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         })
         .expect(200)
 
-      const [, calledInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+      const [, calledInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
       const headers = calledInit.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer override-fabric-token')
 
@@ -269,54 +362,25 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       expect(response.body.result).toEqual({ capabilities: { tools: {} } })
     })
 
-    it('returns 503 when no Fabric access token is configured or provided', async () => {
+    it('returns 503 when no Fabric access token or credentials are configured or provided', async () => {
       delete process.env.FABRIC_MCP_ACCESS_TOKEN
       delete process.env.MICROSOFT_FABRIC_TOKEN
 
       const service = app.get(FabricService)
       const controller = app.get(FabricController)
       expect(controller).toBeDefined()
-
-      await app.close()
-
-      const moduleRefNoToken = await Test.createTestingModule({
-        imports: [
-          ConfigModule.forRoot({
-            isGlobal: true,
-            ignoreEnvFile: true,
-          }),
-          FabricModule,
-        ],
-      })
-        .overrideProvider(PrismaService)
-        .useValue({ semanticModel: { count: semanticModelCountMock } })
-        .overrideProvider(AuditService)
-        .useValue({ record: auditRecordMock })
-        .overrideGuard(OrgAccessGuard)
-        .useValue({
-          canActivate: (context: ExecutionContext) => {
-            const req = context.switchToHttp().getRequest()
-            req.user = { sub: actorId }
-            return true
-          },
-        })
-        .compile()
-
-      app = moduleRefNoToken.createNestApplication()
-      app.setGlobalPrefix('api')
-      app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' })
-      app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }))
-      await app.init()
-
       expect(service).toBeDefined()
       expect(ServiceUnavailableException.prototype).toBeInstanceOf(HttpException)
+
+      await app.close()
+      app = await createTestApp()
 
       const res = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
         .expect(503)
 
-      expect(res.body.message).toMatch(/access token/i)
+      expect(res.body.message).toMatch(/credentials|access token/i)
     })
 
     it('returns 502 when Fabric Power BI MCP responds with a non-OK HTTP status', async () => {
