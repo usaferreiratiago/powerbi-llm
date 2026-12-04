@@ -354,7 +354,6 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         name: 'ExecuteQuery',
         arguments: {
           semanticModelId: 'ds-001',
-          datasetId: 'ds-001',
           daxQuery: 'EVALUATE ROW("Sales", 12500)',
         },
       })
