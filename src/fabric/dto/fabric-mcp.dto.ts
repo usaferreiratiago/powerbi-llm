@@ -10,19 +10,25 @@ import {
 } from 'class-validator'
 
 export class UpsertFabricConfigDto {
-  @ApiPropertyOptional({ description: 'Microsoft Entra ID Client ID (ENTRA_CLIENT_ID).' })
+  @ApiPropertyOptional({
+    description: 'Microsoft Entra ID Client ID (ENTRA_CLIENT_ID).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(255)
   entraClientId?: string
 
-  @ApiPropertyOptional({ description: 'Microsoft Entra ID Client Secret (ENTRA_CLIENT_SECRET).' })
+  @ApiPropertyOptional({
+    description: 'Microsoft Entra ID Client Secret (ENTRA_CLIENT_SECRET).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(512)
   entraClientSecret?: string
 
-  @ApiPropertyOptional({ description: 'Microsoft Entra ID Tenant ID (ENTRA_TENANT_ID).' })
+  @ApiPropertyOptional({
+    description: 'Microsoft Entra ID Tenant ID (ENTRA_TENANT_ID).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(255)
@@ -49,31 +55,42 @@ export class UpsertFabricConfigDto {
   @MaxLength(255)
   pbiClientId?: string
 
-  @ApiPropertyOptional({ description: 'Power BI Client Secret (PBI_CLIENT_SECRET).' })
+  @ApiPropertyOptional({
+    description: 'Power BI Client Secret (PBI_CLIENT_SECRET).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(512)
   pbiClientSecret?: string
 
-  @ApiPropertyOptional({ description: 'Power BI Workspace ID (PBI_WORKSPACE_ID).' })
+  @ApiPropertyOptional({
+    description: 'Power BI Workspace ID (PBI_WORKSPACE_ID).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(255)
   pbiWorkspaceId?: string
 
-  @ApiPropertyOptional({ description: 'Power BI Dataset ID (PBI_DATASET_ID).' })
+  @ApiPropertyOptional({
+    description: 'Power BI Dataset / Semantic Model ID (PBI_DATASET_ID).',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(255)
   pbiDatasetId?: string
 
-  @ApiPropertyOptional({ description: 'Optional custom Fabric Power BI MCP endpoint URL.' })
+  @ApiPropertyOptional({
+    description: 'Optional custom Fabric Power BI MCP endpoint URL.',
+  })
   @IsOptional()
   @IsString()
   @MaxLength(512)
   mcpEndpoint?: string
 
-  @ApiPropertyOptional({ description: 'Whether this live configuration is enabled.', default: true })
+  @ApiPropertyOptional({
+    description: 'Whether this live configuration is enabled.',
+    default: true,
+  })
   @IsOptional()
   @IsBoolean()
   isActive?: boolean
@@ -90,12 +107,12 @@ export class FabricMcpRequestDto {
   method!: string
 
   @ApiPropertyOptional({
-    description: 'Optional JSON-RPC parameters object (e.g., tool name and arguments).',
+    description:
+      'Optional JSON-RPC parameters object (e.g., tool name and arguments).',
     example: {
-      name: 'execute_dax',
+      name: 'ExecuteQuery',
       arguments: {
-        workspaceId: '00000000-0000-0000-0000-000000000000',
-        datasetId: '00000000-0000-0000-0000-000000000000',
+        semanticModelId: '00000000-0000-0000-0000-000000000000',
         daxQuery: 'EVALUATE ROW("TotalSales", 100)',
       },
     },
@@ -106,7 +123,7 @@ export class FabricMcpRequestDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional Microsoft Entra ID / Fabric access token override. If omitted, the server exchanges stored/configured credentials or uses a static token.',
+      'Optional Microsoft Entra ID / Fabric user or delegated access token override.',
   })
   @IsOptional()
   @IsString()
@@ -120,12 +137,21 @@ export class FabricMcpRequestDto {
   @IsString()
   @MaxLength(120)
   workspaceId?: string
+
+  @ApiPropertyOptional({
+    description: 'Optional TMDL version id selected for semantic context.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  tmdlVersion?: string
 }
 
 export class CallFabricToolDto {
   @ApiProperty({
-    description: 'MCP tool name exposed by the Fabric Power BI MCP endpoint.',
-    example: 'list_workspaces',
+    description:
+      'MCP tool name exposed by the Fabric Power BI MCP endpoint (e.g., ExecuteQuery, GetSemanticModelSchema, execute_dax, list_workspaces).',
+    example: 'ExecuteQuery',
   })
   @IsString()
   @IsNotEmpty()
@@ -133,15 +159,20 @@ export class CallFabricToolDto {
   toolName!: string
 
   @ApiPropertyOptional({
-    description: 'Arguments payload passed to the MCP tool.',
-    example: {},
+    description:
+      'Arguments payload passed to the MCP tool (supports semanticModelId, datasetId, daxQuery, etc.).',
+    example: {
+      semanticModelId: '00000000-0000-0000-0000-000000000000',
+      daxQuery: 'EVALUATE ROW("TotalSales", 100)',
+    },
   })
   @IsOptional()
   @IsObject()
   arguments?: Record<string, unknown>
 
   @ApiPropertyOptional({
-    description: 'Optional Microsoft Entra ID / Fabric access token override.',
+    description:
+      'Optional Microsoft Entra ID / Fabric user or delegated access token override.',
   })
   @IsOptional()
   @IsString()
@@ -155,11 +186,20 @@ export class CallFabricToolDto {
   @IsString()
   @MaxLength(120)
   workspaceId?: string
+
+  @ApiPropertyOptional({
+    description: 'Optional TMDL version id selected for semantic context.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  tmdlVersion?: string
 }
 
 export class FabricHealthQueryDto {
   @ApiPropertyOptional({
-    description: 'Whether to perform a live JSON-RPC ping against the MCP endpoint.',
+    description:
+      'Whether to perform a live JSON-RPC ping against the MCP endpoint.',
     default: true,
   })
   @IsOptional()

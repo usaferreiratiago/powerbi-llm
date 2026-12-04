@@ -27,6 +27,9 @@ export const DEFAULT_FABRIC_POWERBI_MCP_URL =
 export const DEFAULT_FABRIC_SCOPE =
   'https://api.fabric.microsoft.com/.default'
 
+export const DEFAULT_PBI_MCP_QUERY_TOOL = 'ExecuteQuery'
+export const DEFAULT_PBI_MCP_SCHEMA_TOOL = 'GetSemanticModelSchema'
+
 const ENCRYPTED_PREFIX = 'enc:v1:'
 const CIPHER_ALGORITHM = 'aes-256-gcm'
 
@@ -45,6 +48,8 @@ export interface JsonRpcResponse<T = unknown> {
 
 type ResolvedFabricSettings = {
   mcpEndpoint: string
+  queryTool: string
+  schemaTool: string
   entraClientId: string | null
   entraClientSecret: string | null
   entraTenantId: string | null
@@ -67,6 +72,8 @@ type CachedToken = {
 export class FabricService {
   private readonly logger = new Logger(FabricService.name)
   private readonly defaultMcpEndpoint: string
+  private readonly defaultQueryTool: string
+  private readonly defaultSchemaTool: string
   private readonly requestTimeoutMs: number
   private readonly encryptionKey: Buffer
   private readonly tokenCache = new Map<string, CachedToken>()
@@ -78,12 +85,23 @@ export class FabricService {
   ) {
     const configuredUrl =
       this.config.get<string>('FABRIC_POWERBI_MCP_URL') ??
+      this.config.get<string>('PBI_MCP_URL') ??
       DEFAULT_FABRIC_POWERBI_MCP_URL
 
     this.defaultMcpEndpoint = configuredUrl.replace(/\/+$/, '')
 
+    this.defaultQueryTool =
+      this.config.get<string>('PBI_MCP_QUERY_TOOL')?.trim() ||
+      DEFAULT_PBI_MCP_QUERY_TOOL
+
+    this.defaultSchemaTool =
+      this.config.get<string>('PBI_MCP_SCHEMA_TOOL')?.trim() ||
+      DEFAULT_PBI_MCP_SCHEMA_TOOL
+
     const timeoutRaw = Number(
-      this.config.get<string>('FABRIC_MCP_TIMEOUT_MS') ?? 30000,
+      this.config.get<string>('FABRIC_MCP_TIMEOUT_MS') ??
+        this.config.get<string>('PBI_MCP_CONNECT_TIMEOUT') ??
+        30000,
     )
     this.requestTimeoutMs =
       Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 30000
@@ -135,7 +153,6 @@ export class FabricService {
     }
 
     if (!storedValue.startsWith(ENCRYPTED_PREFIX)) {
-      // Backward compatibility for legacy unencrypted rows
       return storedValue
     }
 
@@ -201,6 +218,8 @@ export class FabricService {
         pbiWorkspaceId: this.config.get<string>('PBI_WORKSPACE_ID') ?? null,
         pbiDatasetId: this.config.get<string>('PBI_DATASET_ID') ?? null,
         mcpEndpoint: this.defaultMcpEndpoint,
+        queryTool: this.defaultQueryTool,
+        schemaTool: this.defaultSchemaTool,
         isActive: true,
       }
     }
@@ -233,6 +252,8 @@ export class FabricService {
       pbiWorkspaceId,
       pbiDatasetId,
       mcpEndpoint: record.mcpEndpoint || this.defaultMcpEndpoint,
+      queryTool: this.defaultQueryTool,
+      schemaTool: this.defaultSchemaTool,
       isActive: record.isActive,
       updatedAt: record.updatedAt,
     }
@@ -375,8 +396,11 @@ export class FabricService {
         mcpEndpoint: (
           dbConfig.mcpEndpoint ||
           this.config.get<string>('FABRIC_POWERBI_MCP_URL') ||
+          this.config.get<string>('PBI_MCP_URL') ||
           DEFAULT_FABRIC_POWERBI_MCP_URL
         ).replace(/\/+$/, ''),
+        queryTool: this.defaultQueryTool,
+        schemaTool: this.defaultSchemaTool,
         entraClientId:
           this.decryptValue(dbConfig.entraClientId) ??
           this.config.get<string>('ENTRA_CLIENT_ID') ??
@@ -420,6 +444,8 @@ export class FabricService {
 
     return {
       mcpEndpoint: this.defaultMcpEndpoint,
+      queryTool: this.defaultQueryTool,
+      schemaTool: this.defaultSchemaTool,
       entraClientId: this.config.get<string>('ENTRA_CLIENT_ID') ?? null,
       entraClientSecret: this.config.get<string>('ENTRA_CLIENT_SECRET') ?? null,
       entraTenantId: this.config.get<string>('ENTRA_TENANT_ID') ?? null,
@@ -454,6 +480,7 @@ export class FabricService {
 
       const scope =
         this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
+        this.config.get<string>('PBI_MCP_SCOPE')?.trim() ||
         DEFAULT_FABRIC_SCOPE
 
       const formBody = new URLSearchParams({
@@ -522,12 +549,13 @@ export class FabricService {
     }
 
     const staticToken =
+      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
       this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
       this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim()
 
     if (!staticToken) {
       throw new ServiceUnavailableException(
-        'Microsoft Fabric credentials are not configured. Save PBI/Entra credentials or provide accessToken.',
+        'Microsoft Fabric credentials or delegated user access token are not configured. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.',
       )
     }
 
@@ -543,6 +571,46 @@ export class FabricService {
       return overrideToken.trim()
     }
     return this.acquireEntraAccessToken(orgId, settings)
+  }
+
+  private normalizeToolArguments(
+    rawArgs: Record<string, unknown> | undefined,
+    settings: ResolvedFabricSettings,
+    workspaceIdOverride?: string,
+  ): {
+    arguments: Record<string, unknown>
+    effectiveWorkspaceId: string | undefined
+  } {
+    const args: Record<string, unknown> = {
+      ...(rawArgs ?? {}),
+    }
+
+    const effectiveWorkspaceId =
+      workspaceIdOverride?.trim() ||
+      (typeof args.workspaceId === 'string' && args.workspaceId.trim()
+        ? args.workspaceId.trim()
+        : (settings.pbiWorkspaceId ?? undefined))
+
+    if (effectiveWorkspaceId && !args.workspaceId) {
+      args.workspaceId = effectiveWorkspaceId
+    }
+
+    const modelId = settings.pbiDatasetId ?? undefined
+    if (modelId) {
+      if (!args.semanticModelId && !args.datasetId) {
+        args.semanticModelId = modelId
+        args.datasetId = modelId
+      } else if (!args.semanticModelId && typeof args.datasetId === 'string') {
+        args.semanticModelId = args.datasetId
+      } else if (!args.datasetId && typeof args.semanticModelId === 'string') {
+        args.datasetId = args.semanticModelId
+      }
+    }
+
+    return {
+      arguments: args,
+      effectiveWorkspaceId,
+    }
   }
 
   async sendMcpRpc<T = unknown>(
@@ -576,6 +644,10 @@ export class FabricService {
 
     if (workspaceId) {
       headers['x-ms-workspace-id'] = workspaceId
+    }
+
+    if (dto.tmdlVersion?.trim()) {
+      headers['x-tmdl-version'] = dto.tmdlVersion.trim()
     }
 
     const controller = new AbortController()
@@ -620,7 +692,9 @@ export class FabricService {
         metadata: {
           method: dto.method.trim(),
           workspaceId: workspaceId ?? null,
+          semanticModelId: settings.pbiDatasetId ?? null,
           datasetId: settings.pbiDatasetId ?? null,
+          tmdlVersion: dto.tmdlVersion?.trim() ?? null,
         },
       })
 
@@ -666,42 +740,34 @@ export class FabricService {
     actorId: string,
     accessToken?: string,
     workspaceId?: string,
+    tmdlVersion?: string,
   ) {
     return this.sendMcpRpc(orgId, actorId, {
       method: 'tools/list',
       accessToken,
       workspaceId,
+      tmdlVersion,
     })
   }
 
   async callTool(orgId: string, actorId: string, dto: CallFabricToolDto) {
     const settings = await this.resolveSettings(orgId)
-    const args: Record<string, unknown> = {
-      ...(dto.arguments ?? {}),
-    }
-
-    const effectiveWorkspaceId =
-      dto.workspaceId?.trim() ||
-      (typeof args.workspaceId === 'string' && args.workspaceId.trim()
-        ? args.workspaceId.trim()
-        : settings.pbiWorkspaceId)
-
-    if (effectiveWorkspaceId && !args.workspaceId) {
-      args.workspaceId = effectiveWorkspaceId
-    }
-
-    if (settings.pbiDatasetId && !args.datasetId) {
-      args.datasetId = settings.pbiDatasetId
-    }
+    const { arguments: normalizedArgs, effectiveWorkspaceId } =
+      this.normalizeToolArguments(
+        dto.arguments,
+        settings,
+        dto.workspaceId,
+      )
 
     return this.sendMcpRpc(orgId, actorId, {
       method: 'tools/call',
       params: {
         name: dto.toolName.trim(),
-        arguments: args,
+        arguments: normalizedArgs,
       },
       accessToken: dto.accessToken,
-      workspaceId: effectiveWorkspaceId ?? undefined,
+      workspaceId: effectiveWorkspaceId,
+      tmdlVersion: dto.tmdlVersion,
     })
   }
 
@@ -720,18 +786,22 @@ export class FabricService {
     )
 
     const hasStaticToken = Boolean(
-      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
+      this.config.get<string>('PBI_ACCESS_TOKEN')?.trim() ||
+        this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN')?.trim() ||
         this.config.get<string>('MICROSOFT_FABRIC_TOKEN')?.trim(),
     )
 
     return {
       organizationId: orgId,
       endpoint: settings.mcpEndpoint,
+      queryTool: settings.queryTool,
+      schemaTool: settings.schemaTool,
       configSource: settings.source,
       hasDefaultToken: hasServicePrincipal || hasStaticToken,
       hasServicePrincipal,
       pbiWorkspaceId: settings.pbiWorkspaceId,
       pbiDatasetId: settings.pbiDatasetId,
+      semanticModelId: settings.pbiDatasetId,
       semanticModelCount,
       probeRequested: probe,
     }

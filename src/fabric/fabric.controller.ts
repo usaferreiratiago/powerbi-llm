@@ -36,7 +36,8 @@ export class FabricController {
   @Get('config')
   @Roles(Role.VIEWER)
   @ApiOperation({
-    summary: 'Get stored Microsoft Entra ID and Power BI credentials configuration',
+    summary:
+      'Get stored Microsoft Entra ID and Power BI credentials configuration',
   })
   getConfig(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return this.fabricService.getConfig(orgId)
@@ -45,7 +46,8 @@ export class FabricController {
   @Put('config')
   @Roles(Role.ADMIN)
   @ApiOperation({
-    summary: 'Save or update Microsoft Entra ID and Power BI credentials in Prisma for live mode',
+    summary:
+      'Save or update Microsoft Entra ID and Power BI credentials in Prisma for live mode',
   })
   upsertConfig(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -83,6 +85,7 @@ export class FabricController {
       user.sub,
       body.accessToken,
       body.workspaceId,
+      body.tmdlVersion,
     )
   }
 
@@ -90,7 +93,8 @@ export class FabricController {
   @HttpCode(200)
   @Roles(Role.EDITOR)
   @ApiOperation({
-    summary: 'Execute a tool on the Fabric Power BI MCP server',
+    summary:
+      'Execute a tool on the Fabric Power BI MCP server (e.g., ExecuteQuery, GetSemanticModelSchema)',
   })
   callTool(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -104,7 +108,8 @@ export class FabricController {
   @HttpCode(200)
   @Roles(Role.EDITOR)
   @ApiOperation({
-    summary: 'Send a raw JSON-RPC 2.0 request to the Fabric Power BI MCP endpoint',
+    summary:
+      'Send a raw JSON-RPC 2.0 request to the Fabric Power BI MCP endpoint',
   })
   sendRpc(
     @Param('orgId', ParseUUIDPipe) orgId: string,
