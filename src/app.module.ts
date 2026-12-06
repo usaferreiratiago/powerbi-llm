@@ -23,6 +23,7 @@ import { DashboardModule } from './dashbaord/dashboard.module';
 import { ChatModule } from './chat/chat.module';
 import { MicrosoftAuthModule } from './auth/microsoft/microsoft-auth.module';
 import { OktaModule } from './okta/okta.module';
+import { VpnModule } from './vpn/vpn.module';
 
 
 
@@ -57,6 +58,7 @@ import { OktaModule } from './okta/okta.module';
     ChatModule,
     MicrosoftAuthModule,
     OktaModule,
+    VpnModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
