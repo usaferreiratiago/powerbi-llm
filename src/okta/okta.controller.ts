@@ -1,4 +1,4 @@
-import { Controller, Get, Query } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import {
@@ -6,6 +6,7 @@ import {
   CurrentUser,
 } from '../common/decorators/current-user.decorator';
 import { Public } from '../common/decorators/public.decorator';
+import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { OktaAuthorizeQueryDto, OktaCallbackQueryDto } from './dto/okta.dto';
 import { OktaService } from './okta.service';
 
@@ -27,6 +28,7 @@ export class OktaController {
   }
 
   @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Get('link')
   @ApiOperation({
