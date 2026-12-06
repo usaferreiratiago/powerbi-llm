@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
+import * as nodemailer from 'nodemailer';
 import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -30,9 +31,18 @@ const slugify = (value: string): string =>
 const hashResetToken = (rawToken: string): string =>
   createHash('sha256').update(rawToken).digest('hex');
 
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private transporter: nodemailer.Transporter | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -160,7 +170,9 @@ export class AuthService {
       }),
     ]);
 
-    return { message: 'Password has been reset successfully. You can now sign in.' };
+    return {
+      message: 'Password has been reset successfully. You can now sign in.',
+    };
   }
 
   async me(userId: string) {
@@ -186,11 +198,75 @@ export class AuthService {
     });
   }
 
-  private async sendPasswordResetEmail(email: string, resetUrl: string): Promise<void> {
+  private getTransporter(): nodemailer.Transporter | null {
+    if (this.transporter) {
+      return this.transporter;
+    }
+
+    const host = this.config.get<string>('SMTP_HOST')?.trim();
+    if (!host) {
+      return null;
+    }
+
+    const port = Number(this.config.get<string>('SMTP_PORT') ?? 587);
+    const secureEnv = this.config.get<string>('SMTP_SECURE');
+    const secure =
+      secureEnv !== undefined ? secureEnv === 'true' : port === 465;
+    const user = this.config.get<string>('SMTP_USER')?.trim();
+    const pass = this.config.get<string>('SMTP_PASS');
+
+    this.transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure,
+      ...(user && pass ? { auth: { user, pass } } : {}),
+    });
+
+    return this.transporter;
+  }
+
+  private async sendPasswordResetEmail(
+    email: string,
+    resetUrl: string,
+  ): Promise<void> {
     if (this.config.get<string>('NODE_ENV') !== 'production') {
       this.logger.log(`Password reset link for ${email}: ${resetUrl}`);
     }
-    // Integrate your email provider here (e.g., Resend / SendGrid / SMTP).
+
+    const transporter = this.getTransporter();
+    if (!transporter) {
+      if (this.config.get<string>('NODE_ENV') === 'production') {
+        this.logger.warn(
+          'SMTP_HOST is not configured; password reset email was not sent.',
+        );
+      }
+      return;
+    }
+
+    const from =
+      this.config.get<string>('MAIL_FROM')?.trim() ??
+      this.config.get<string>('SMTP_USER')?.trim() ??
+      'no-reply@localhost';
+    const safeUrl = escapeHtml(resetUrl);
+
+    await transporter.sendMail({
+      from,
+      to: email,
+      subject: 'Reset your password',
+      text: [
+        'We received a request to reset your password.',
+        '',
+        `Open this link to choose a new password (valid for 30 minutes):`,
+        resetUrl,
+        '',
+        'If you did not request this, you can safely ignore this email.',
+      ].join('\n'),
+      html: [
+        '<p>We received a request to reset your password.</p>',
+        `<p><a href="${safeUrl}">Reset your password</a> (valid for 30 minutes).</p>`,
+        '<p>If you did not request this, you can safely ignore this email.</p>',
+      ].join(''),
+    });
   }
 
   private token(sub: string, email: string) {
