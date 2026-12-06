@@ -1,8 +1,20 @@
-
+import { jest } from '@jest/globals';
+import { Logger } from '@nestjs/common';
 import request from 'supertest';
 import { TestContext, createTestApp, closeTestApp } from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser } from './utils/auth';
+
+function extractResetTokenFromLogs(logSpy: jest.SpiedFunction<typeof Logger.log>): string {
+  for (const call of logSpy.mock.calls) {
+    const combined = call.map((arg) => String(arg)).join(' ');
+    const match = combined.match(/[?&]resetToken=([^&\s]+)/);
+    if (match?.[1]) {
+      return decodeURIComponent(match[1]);
+    }
+  }
+  throw new Error('Could not find resetToken in Logger.log calls');
+}
 
 describe('Auth (e2e)', () => {
   let ctx: TestContext;
@@ -13,6 +25,7 @@ describe('Auth (e2e)', () => {
   });
 
   afterEach(async () => {
+    jest.restoreAllMocks();
     await closeTestApp(ctx);
   });
 
@@ -128,6 +141,153 @@ describe('Auth (e2e)', () => {
           password: 'Test1234!@#$',
         })
         .expect(401);
+    });
+  });
+
+  describe('POST /api/v1/auth/forgot-password', () => {
+    it('returns a generic success message for existing users and creates a hashed reset token', async () => {
+      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
+      const { user } = await registerUser(ctx.app, {
+        email: 'forgot@test.com',
+        password: 'Test1234!@#$',
+      });
+
+      const res = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: user.email })
+        .expect(201);
+
+      expect(res.body).toEqual({
+        message:
+          'If an account exists for that email address, a password reset link has been sent.',
+      });
+
+      const tokens = await ctx.prisma.passwordResetToken.findMany({
+        where: { userId: user.id },
+      });
+      expect(tokens).toHaveLength(1);
+      expect(tokens[0].usedAt).toBeNull();
+      expect(tokens[0].tokenHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(extractResetTokenFromLogs(logSpy)).toEqual(expect.any(String));
+    });
+
+    it('returns the same generic success message for unknown email addresses without creating tokens', async () => {
+      const res = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: 'nonexistent@test.com' })
+        .expect(201);
+
+      expect(res.body).toEqual({
+        message:
+          'If an account exists for that email address, a password reset link has been sent.',
+      });
+
+      const tokenCount = await ctx.prisma.passwordResetToken.count();
+      expect(tokenCount).toBe(0);
+    });
+
+    it('rejects invalid email addresses with 400 Bad Request', async () => {
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: 'not-an-email' })
+        .expect(400);
+    });
+  });
+
+  describe('POST /api/v1/auth/reset-password', () => {
+    it('updates the password with a valid token, marks the token used, and allows login with the new password', async () => {
+      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
+      const oldPassword = 'OldPassword123!';
+      const newPassword = 'NewPassword456!';
+
+      const { user } = await registerUser(ctx.app, {
+        email: 'reset@test.com',
+        password: oldPassword,
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: user.email })
+        .expect(201);
+
+      const rawToken = extractResetTokenFromLogs(logSpy);
+
+      const resetRes = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/reset-password')
+        .send({
+          token: rawToken,
+          newPassword,
+        })
+        .expect(201);
+
+      expect(resetRes.body).toEqual({
+        message: 'Password has been reset successfully. You can now sign in.',
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/login')
+        .send({
+          email: user.email,
+          password: oldPassword,
+        })
+        .expect(401);
+
+      const loginRes = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/login')
+        .send({
+          email: user.email,
+          password: newPassword,
+        })
+        .expect(201);
+
+      expect(loginRes.body.accessToken).toEqual(expect.any(String));
+
+      // Reusing the same reset token must fail.
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/reset-password')
+        .send({
+          token: rawToken,
+          newPassword: 'AnotherPassword789!',
+        })
+        .expect(400);
+    });
+
+    it('rejects expired reset tokens with 400 Bad Request', async () => {
+      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
+      const { user } = await registerUser(ctx.app, {
+        email: 'expired@test.com',
+        password: 'Test1234!@#$',
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: user.email })
+        .expect(201);
+
+      const rawToken = extractResetTokenFromLogs(logSpy);
+
+      await ctx.prisma.passwordResetToken.updateMany({
+        where: { userId: user.id },
+        data: { expiresAt: new Date(Date.now() - 60_000) },
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/reset-password')
+        .send({
+          token: rawToken,
+          newPassword: 'NewPassword456!',
+        })
+        .expect(400);
+    });
+
+    it('rejects invalid payload fields with 400 Bad Request', async () => {
+      await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/reset-password')
+        .send({
+          token: 'short-token',
+          newPassword: 'short',
+        })
+        .expect(400);
     });
   });
 
