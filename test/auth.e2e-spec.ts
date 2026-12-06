@@ -5,21 +5,32 @@ import { TestContext, createTestApp, closeTestApp } from './utils/app';
 import { cleanDb } from './utils/db';
 import { registerUser } from './utils/auth';
 
-function extractResetTokenFromLogs(logSpy: jest.SpiedFunction<typeof Logger.log>): string {
-  for (const call of logSpy.mock.calls) {
+type LogCalls = Array<unknown[]>;
+
+function extractResetTokenFromCalls(calls: LogCalls): string {
+  for (const call of calls) {
     const combined = call.map((arg) => String(arg)).join(' ');
     const match = combined.match(/[?&]resetToken=([^&\s]+)/);
     if (match?.[1]) {
       return decodeURIComponent(match[1]);
     }
   }
-  throw new Error('Could not find resetToken in Logger.log calls');
+  throw new Error('Could not find resetToken in Logger calls');
 }
 
 describe('Auth (e2e)', () => {
   let ctx: TestContext;
+  let prototypeLogSpy: jest.SpiedFunction<typeof Logger.prototype.log>;
+  let staticLogSpy: jest.SpiedFunction<typeof Logger.log>;
 
   beforeEach(async () => {
+    prototypeLogSpy = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation(() => undefined);
+    staticLogSpy = jest
+      .spyOn(Logger, 'log')
+      .mockImplementation(() => undefined);
+
     ctx = await createTestApp();
     await cleanDb(ctx.prisma);
   });
@@ -28,6 +39,14 @@ describe('Auth (e2e)', () => {
     jest.restoreAllMocks();
     await closeTestApp(ctx);
   });
+
+  function getCapturedResetToken(): string {
+    const allCalls: LogCalls = [
+      ...prototypeLogSpy.mock.calls,
+      ...staticLogSpy.mock.calls,
+    ];
+    return extractResetTokenFromCalls(allCalls);
+  }
 
   describe('POST /api/v1/auth/register', () => {
     it('creates a user, organization, membership, and returns an access token', async () => {
@@ -146,7 +165,6 @@ describe('Auth (e2e)', () => {
 
   describe('POST /api/v1/auth/forgot-password', () => {
     it('returns a generic success message for existing users and creates a hashed reset token', async () => {
-      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
       const { user } = await registerUser(ctx.app, {
         email: 'forgot@test.com',
         password: 'Test1234!@#$',
@@ -168,7 +186,7 @@ describe('Auth (e2e)', () => {
       expect(tokens).toHaveLength(1);
       expect(tokens[0].usedAt).toBeNull();
       expect(tokens[0].tokenHash).toMatch(/^[a-f0-9]{64}$/);
-      expect(extractResetTokenFromLogs(logSpy)).toEqual(expect.any(String));
+      expect(getCapturedResetToken()).toEqual(expect.any(String));
     });
 
     it('returns the same generic success message for unknown email addresses without creating tokens', async () => {
@@ -196,7 +214,6 @@ describe('Auth (e2e)', () => {
 
   describe('POST /api/v1/auth/reset-password', () => {
     it('updates the password with a valid token, marks the token used, and allows login with the new password', async () => {
-      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
       const oldPassword = 'OldPassword123!';
       const newPassword = 'NewPassword456!';
 
@@ -210,7 +227,7 @@ describe('Auth (e2e)', () => {
         .send({ email: user.email })
         .expect(201);
 
-      const rawToken = extractResetTokenFromLogs(logSpy);
+      const rawToken = getCapturedResetToken();
 
       const resetRes = await request(ctx.app.getHttpServer())
         .post('/api/v1/auth/reset-password')
@@ -253,7 +270,6 @@ describe('Auth (e2e)', () => {
     });
 
     it('rejects expired reset tokens with 400 Bad Request', async () => {
-      const logSpy = jest.spyOn(Logger, 'log').mockImplementation(() => undefined);
       const { user } = await registerUser(ctx.app, {
         email: 'expired@test.com',
         password: 'Test1234!@#$',
@@ -264,7 +280,7 @@ describe('Auth (e2e)', () => {
         .send({ email: user.email })
         .expect(201);
 
-      const rawToken = extractResetTokenFromLogs(logSpy);
+      const rawToken = getCapturedResetToken();
 
       await ctx.prisma.passwordResetToken.updateMany({
         where: { userId: user.id },
