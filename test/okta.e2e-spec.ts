@@ -1,4 +1,13 @@
 import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals';
+import {
   ExecutionContext,
   INestApplication,
   ValidationPipe,
@@ -76,7 +85,8 @@ function decodeStatePayload(state: string): {
 describe('Okta Authentication (e2e)', () => {
   let app: INestApplication;
   let jwtService: JwtService;
-  let fetchMock: jest.Mock;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let fetchMock: jest.Mock<(...args: any[]) => Promise<any>>;
 
   let users: StoredUser[];
   let oktaIdentities: StoredOktaIdentity[];
@@ -84,15 +94,17 @@ describe('Okta Authentication (e2e)', () => {
 
   const prismaMock = {
     user: {
-      findUnique: jest.fn(async ({ where }: { where: { id?: string; email?: string } }) => {
-        if (where.id) {
-          return users.find((u) => u.id === where.id) ?? null;
-        }
-        if (where.email) {
-          return users.find((u) => u.email === where.email) ?? null;
-        }
-        return null;
-      }),
+      findUnique: jest.fn(
+        async ({ where }: { where: { id?: string; email?: string } }) => {
+          if (where.id) {
+            return users.find((u) => u.id === where.id) ?? null;
+          }
+          if (where.email) {
+            return users.find((u) => u.email === where.email) ?? null;
+          }
+          return null;
+        },
+      ),
     },
     oktaIdentity: {
       findUnique: jest.fn(
@@ -295,7 +307,6 @@ describe('Okta Authentication (e2e)', () => {
     it('links an Okta identity to the authenticated user and allows subsequent SSO login', async () => {
       const userToken = signUserToken(users[0]);
 
-      // 1. Start link flow
       const linkInitRes = await request(app.getHttpServer())
         .get('/api/v1/auth/okta/link')
         .set('Authorization', `Bearer ${userToken}`)
@@ -323,7 +334,6 @@ describe('Okta Authentication (e2e)', () => {
         }),
       });
 
-      // 2. Complete link callback
       const linkCallbackRes = await request(app.getHttpServer())
         .get('/api/v1/auth/okta/callback')
         .query({ code: 'auth-code-link', state: linkState })
@@ -342,7 +352,6 @@ describe('Okta Authentication (e2e)', () => {
         displayName: users[0].name,
       });
 
-      // 3. Start login flow and complete callback
       const loginInitRes = await request(app.getHttpServer())
         .get('/api/v1/auth/okta/login')
         .expect(200);
