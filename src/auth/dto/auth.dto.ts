@@ -11,3 +11,12 @@ export class LoginDto {
   @IsEmail() email: string;
   @IsString() password: string;
 }
+
+export class ForgotPasswordDto {
+  @IsEmail() email: string;
+}
+
+export class ResetPasswordDto {
+  @IsString() @MinLength(16) @MaxLength(256) token: string;
+  @IsString() @MinLength(10) @MaxLength(128) newPassword: string;
+}

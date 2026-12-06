@@ -1,13 +1,23 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as argon2 from 'argon2';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { LoginDto, RegisterDto } from './dto/auth.dto';
+import {
+  ForgotPasswordDto,
+  LoginDto,
+  RegisterDto,
+  ResetPasswordDto,
+} from './dto/auth.dto';
+
+const RESET_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 const slugify = (value: string): string =>
   value
@@ -17,11 +27,17 @@ const slugify = (value: string): string =>
     .replace(/^-|-$/g, '')
     .slice(0, 40);
 
+const hashResetToken = (rawToken: string): string =>
+  createHash('sha256').update(rawToken).digest('hex');
+
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
+    private readonly config: ConfigService,
   ) {}
 
   async register(dto: RegisterDto) {
@@ -76,6 +92,77 @@ export class AuthService {
     return this.token(user.id, user.email);
   }
 
+  async forgotPassword(dto: ForgotPasswordDto): Promise<{ message: string }> {
+    const email = dto.email.toLowerCase().trim();
+    const genericResponse = {
+      message:
+        'If an account exists for that email address, a password reset link has been sent.',
+    };
+
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (!user) {
+      return genericResponse;
+    }
+
+    const rawToken = randomBytes(32).toString('hex');
+    const tokenHash = hashResetToken(rawToken);
+    const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+
+    await this.prisma.$transaction([
+      this.prisma.passwordResetToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: new Date() },
+      }),
+      this.prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash,
+          expiresAt,
+        },
+      }),
+    ]);
+
+    const appUrl = (
+      this.config.get<string>('APP_URL') ??
+      this.config.get<string>('CORS_ORIGINS')?.split(',')[0] ??
+      'http://localhost:5173'
+    ).replace(/\/+$/, '');
+    const resetUrl = `${appUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
+
+    await this.sendPasswordResetEmail(user.email, resetUrl);
+
+    return genericResponse;
+  }
+
+  async resetPassword(dto: ResetPasswordDto): Promise<{ message: string }> {
+    const tokenHash = hashResetToken(dto.token.trim());
+    const now = new Date();
+
+    const record = await this.prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
+
+    if (!record || record.usedAt || record.expiresAt <= now) {
+      throw new BadRequestException('Invalid or expired password reset token');
+    }
+
+    const nextPasswordHash = await argon2.hash(dto.newPassword);
+
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: record.userId },
+        data: { passwordHash: nextPasswordHash },
+      }),
+      this.prisma.passwordResetToken.update({
+        where: { id: record.id },
+        data: { usedAt: now },
+      }),
+    ]);
+
+    return { message: 'Password has been reset successfully. You can now sign in.' };
+  }
+
   async me(userId: string) {
     return this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
@@ -97,6 +184,13 @@ export class AuthService {
         },
       },
     });
+  }
+
+  private async sendPasswordResetEmail(email: string, resetUrl: string): Promise<void> {
+    if (this.config.get<string>('NODE_ENV') !== 'production') {
+      this.logger.log(`Password reset link for ${email}: ${resetUrl}`);
+    }
+    // Integrate your email provider here (e.g., Resend / SendGrid / SMTP).
   }
 
   private token(sub: string, email: string) {
