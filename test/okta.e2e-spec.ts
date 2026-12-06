@@ -10,6 +10,7 @@ import {
 import {
   ExecutionContext,
   INestApplication,
+  UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -93,6 +94,9 @@ describe('Okta Authentication (e2e)', () => {
   let idCounter: number;
 
   const prismaMock = {
+    organization: {
+      findUnique: jest.fn(async () => null),
+    },
     user: {
       findUnique: jest.fn(
         async ({ where }: { where: { id?: string; email?: string } }) => {
@@ -207,7 +211,7 @@ describe('Okta Authentication (e2e)', () => {
           }>();
           const authHeader = req.headers.authorization;
           if (!authHeader?.startsWith('Bearer ')) {
-            return false;
+            throw new UnauthorizedException('Missing bearer token');
           }
           const token = authHeader.slice(7).trim();
           const payload = await jwtService.verifyAsync<{
@@ -282,7 +286,7 @@ describe('Okta Authentication (e2e)', () => {
     it('rejects unauthenticated requests', async () => {
       await request(app.getHttpServer())
         .get('/api/v1/auth/okta/link')
-        .expect(403);
+        .expect(401);
     });
 
     it('returns a link authorization URL for an authenticated user', async () => {
@@ -341,6 +345,7 @@ describe('Okta Authentication (e2e)', () => {
 
       expect(linkCallbackRes.body).toEqual({
         linked: true,
+        organizationId: null,
         message: 'Okta account successfully linked.',
       });
       expect(oktaIdentities).toHaveLength(1);
@@ -454,4 +459,4 @@ describe('Okta Authentication (e2e)', () => {
         .expect(400);
     });
   });
-});
+});s
