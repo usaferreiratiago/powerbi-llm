@@ -46,6 +46,7 @@ model Organization {
   companyProfile CompanyProfile?
   fabricConfig   FabricIntegrationConfig?
   oktaConfig     OktaIntegrationConfig?
+  vpnConfig      VpnIntegrationConfig?
   aiConfigs      AiProviderConfig[]
   tmdlDocuments  TmdlDocument[]
   memberships    Membership[]
@@ -75,6 +76,39 @@ model OktaIntegrationConfig {
   updatedAt        DateTime     @updatedAt
 
   @@map("okta_integration_configs")
+}
+
+model VpnIntegrationConfig {
+  id                String       @id @default(uuid(7))
+  organizationId    String       @unique
+  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  provider          String       @default("FORTICLIENT_ZTNA")
+  displayName       String?
+  gatewayHost       String?
+  gatewayPort       Int?
+  ztnaTelemetryUrl  String?
+  profileName       String?
+  realm             String?
+  authMethod        String       @default("SAML_SSO")
+  clientId          String?
+  // Encrypted at application layer (AES-256-GCM) before persistence.
+  clientSecret      String?
+  clientSecretHint  String?
+  apiToken          String?
+  apiTokenHint      String?
+  allowedCidrs      Json         @default("[]")
+  requireZtnaPosture Boolean     @default(false)
+  healthCheckPath   String?
+  isActive          Boolean      @default(true)
+  lastTestedAt      DateTime?
+  lastTestStatus    String?
+  lastTestLatencyMs Int?
+
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  @@map("vpn_integration_configs")
 }
 
 model FabricIntegrationConfig {
