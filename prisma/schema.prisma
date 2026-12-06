@@ -156,6 +156,7 @@ model User {
   auditLogs            AuditLog[]
   microsoftIdentities  MicrosoftIdentity[]
   microsoftOAuthTokens MicrosoftOAuthToken[]
+  oktaIdentities       OktaIdentity[]
   passwordResetTokens  PasswordResetToken[]
 
   @@map("users")
@@ -206,6 +207,23 @@ model MicrosoftOAuthToken {
   @@unique([userId, tenantId])
   @@index([tenantId])
   @@map("microsoft_oauth_tokens")
+}
+
+model OktaIdentity {
+  id            String   @id @default(uuid(7))
+  userId        String
+  issuer        String
+  oktaSubjectId String
+  email         String?
+  displayName   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([issuer, oktaSubjectId])
+  @@index([userId])
+  @@map("okta_identities")
 }
 
 model Membership {
