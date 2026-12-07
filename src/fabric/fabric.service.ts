@@ -16,6 +16,7 @@ import {
 } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
 import { PrismaService } from '../prisma/prisma.service'
+import { MicrosoftTokenService } from '../auth/microsoft/microsoft-token.service'
 import {
   CallFabricToolDto,
   FabricMcpRequestDto,
@@ -33,6 +34,8 @@ export const DEFAULT_FABRIC_POWERBI_MCP_URL =
  * Request a token via the authorization-code flow with:
  *   scope = https://api.fabric.microsoft.com/.default
  *   delegated permissions = Workspace.Read.All, Dataset.Read.All, Capacity.Read.All, …
+ *
+ * Keep this in sync with FABRIC_MCP_SCOPE in microsoft-token.service.ts.
  */
 export const DEFAULT_FABRIC_MCP_SCOPE =
   'https://api.fabric.microsoft.com/.default'
@@ -54,6 +57,17 @@ export interface JsonRpcResponse<T = unknown> {
     message: string
     data?: unknown
   }
+}
+
+type TokenSource =
+  | 'override'
+  | 'msal-delegated'
+  | 'static-env'
+  | 'client-credentials'
+
+type ResolvedToken = {
+  token: string
+  source: TokenSource
 }
 
 type ResolvedFabricSettings = {
@@ -89,12 +103,19 @@ export class FabricService {
   private readonly defaultOauthScope: string
   private readonly requestTimeoutMs: number
   private readonly encryptionKey: Buffer
-  private readonly tokenCache = new Map<string, CachedToken>()
+
+  /**
+   * Cache for **client-credentials** tokens only (non-hosted MCP endpoints).
+   * Never used for the hosted Fabric MCP endpoint — MSAL handles per-user
+   * token caching through MicrosoftTokenService instead.
+   */
+  private readonly clientCredentialsCache = new Map<string, CachedToken>()
 
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly microsoftTokenService: MicrosoftTokenService,
   ) {
     const configuredUrl =
       this.config.get<string>('FABRIC_POWERBI_MCP_URL') ??
@@ -143,6 +164,10 @@ export class FabricService {
     this.encryptionKey = createHash('sha256').update(secretSeed).digest()
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Bootstrap helpers                                                       */
+  /* ---------------------------------------------------------------------- */
+
   private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: orgId },
@@ -158,6 +183,10 @@ export class FabricService {
     const trimmed = endpoint?.trim().replace(/\/+$/, '')
     return trimmed || this.defaultMcpEndpoint
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Encryption (unchanged)                                                  */
+  /* ---------------------------------------------------------------------- */
 
   private encryptValue(plainText: string | null | undefined): string | null {
     if (plainText === undefined || plainText === null) {
@@ -232,9 +261,12 @@ export class FabricService {
     if (!trimmed) {
       return null
     }
-    const tail = trimmed.slice(-4)
-    return `••••${tail}`
+    return `••••${trimmed.slice(-4)}`
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Config CRUD (unchanged)                                                 */
+  /* ---------------------------------------------------------------------- */
 
   async getConfig(orgId: string) {
     await this.ensureOrganization(orgId)
@@ -414,7 +446,7 @@ export class FabricService {
       },
     })
 
-    this.tokenCache.delete(orgId)
+    this.clientCredentialsCache.delete(orgId)
 
     await this.audit.record({
       organizationId: orgId,
@@ -455,7 +487,7 @@ export class FabricService {
       where: { id: existing.id },
     })
 
-    this.tokenCache.delete(orgId)
+    this.clientCredentialsCache.delete(orgId)
 
     await this.audit.record({
       organizationId: orgId,
@@ -468,6 +500,10 @@ export class FabricService {
       },
     })
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Settings resolution                                                     */
+  /* ---------------------------------------------------------------------- */
 
   private async resolveSettings(orgId: string): Promise<ResolvedFabricSettings> {
     await this.ensureOrganization(orgId)
@@ -554,6 +590,19 @@ export class FabricService {
     }
   }
 
+  /**
+   * Single source of truth for the tenant ID used to build the MSAL authority.
+   * Org-level config wins; env var is a system-wide fallback.
+   */
+  private resolveTenantId(settings: ResolvedFabricSettings): string | null {
+    return (
+      settings.pbiTenantId ||
+      settings.entraTenantId ||
+      this.config.get<string>('ENTRA_TENANT_ID')?.trim() ||
+      null
+    )
+  }
+
   private isHostedPowerBiConsumptionEndpoint(endpoint: string): boolean {
     try {
       const url = new URL(endpoint)
@@ -566,138 +615,195 @@ export class FabricService {
     }
   }
 
+  private getConfiguredStaticAccessToken(): string | null {
+    const candidates = [
+      this.config.get<string>('PBI_ACCESS_TOKEN'),
+      this.config.get<string>('FABRIC_MCP_ACCESS_TOKEN'),
+      this.config.get<string>('MICROSOFT_FABRIC_TOKEN'),
+    ]
+
+    for (const value of candidates) {
+      if (typeof value === 'string' && value.trim().length > 0) {
+        return value.trim()
+      }
+    }
+    return null
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Token acquisition                                                       */
+  /* ---------------------------------------------------------------------- */
+
   /**
-   * The hosted Power BI MCP endpoint does **not** accept client-credentials
-   * tokens. This method is therefore never called for that endpoint.
-   * It remains only for non-hosted / custom MCP endpoints that may support
-   * service-principal auth.
+   * Client-credentials token acquisition. Used **only** for non-hosted /
+   * custom MCP endpoints that explicitly support service-principal auth.
+   * The hosted Fabric MCP endpoint never reaches this method.
    */
-  private async acquireEntraAccessToken(
+  private async acquireClientCredentialsToken(
     orgId: string,
     settings: ResolvedFabricSettings,
   ): Promise<string> {
-    const cached = this.tokenCache.get(orgId)
+    const cached = this.clientCredentialsCache.get(orgId)
     if (cached && cached.expiresAtMs > Date.now() + 30_000) {
       return cached.token
     }
 
-    const isHostedPowerBiMcp = this.isHostedPowerBiConsumptionEndpoint(
-      settings.mcpEndpoint,
-    )
-
-    if (isHostedPowerBiMcp) {
-      // Should never reach here — resolveAccessToken enforces an explicit
-      // delegated token for this endpoint.
-      throw new ServiceUnavailableException(
-        `The hosted Fabric Power BI MCP endpoint requires a delegated Microsoft Entra user token scoped to ${DEFAULT_FABRIC_MCP_SCOPE}. ` +
-          `Supply it via the "accessToken" field. Client-credentials tokens are not supported.`,
-      )
-    }
-
-    const tenantId = settings.pbiTenantId || settings.entraTenantId
+    const tenantId = this.resolveTenantId(settings)
     const clientId = settings.pbiClientId || settings.entraClientId
     const clientSecret = settings.pbiClientSecret || settings.entraClientSecret
 
-    if (tenantId && clientId && clientSecret) {
-      const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(
-        tenantId,
-      )}/oauth2/v2.0/token`
-
-      const formBody = new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        scope: settings.oauthScope,
-        grant_type: 'client_credentials',
-      })
-
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
-
-      try {
-        const res = await fetch(tokenUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: formBody.toString(),
-          signal: controller.signal,
-        })
-
-        const payload = (await res.json().catch(() => null)) as {
-          access_token?: string
-          expires_in?: number
-          error?: string
-          error_description?: string
-        } | null
-
-        if (!res.ok || !payload?.access_token) {
-          throw new BadGatewayException({
-            message:
-              payload?.error_description ||
-              payload?.error ||
-              `Microsoft Entra ID token request failed with status ${res.status}.`,
-            status: res.status,
-            details: payload,
-          })
-        }
-
-        const expiresInSec =
-          typeof payload.expires_in === 'number' && payload.expires_in > 0
-            ? payload.expires_in
-            : 3600
-
-        this.tokenCache.set(orgId, {
-          token: payload.access_token,
-          expiresAtMs: Date.now() + expiresInSec * 1000,
-        })
-
-        return payload.access_token
-      } catch (error) {
-        if (error instanceof HttpException) {
-          throw error
-        }
-        if (error instanceof Error && error.name === 'AbortError') {
-          throw new ServiceUnavailableException(
-            `Microsoft Entra ID token request timed out after ${this.requestTimeoutMs}ms.`,
-          )
-        }
-        throw new InternalServerErrorException(
-          'Failed to acquire Microsoft Entra ID access token.',
-        )
-      } finally {
-        clearTimeout(timer)
-      }
-    }
-
-    throw new ServiceUnavailableException(
-      `Microsoft Fabric credentials or an access token are not configured for organization ${orgId}. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.`,
-    )
-  }
-
-  private async resolveAccessToken(
-    orgId: string,
-    settings: ResolvedFabricSettings,
-    overrideToken?: string,
-  ): Promise<string> {
-    const isHostedPowerBiMcp = this.isHostedPowerBiConsumptionEndpoint(
-      settings.mcpEndpoint,
-    )
-
-    if (overrideToken?.trim()) {
-      return overrideToken.trim()
-    }
-
-    if (isHostedPowerBiMcp) {
-      // Hard requirement: no fallback to static tokens or client-credentials.
+    if (!tenantId || !clientId || !clientSecret) {
       throw new ServiceUnavailableException(
-        `The hosted Fabric Power BI MCP endpoint requires a delegated Microsoft Entra user token scoped to ${DEFAULT_FABRIC_MCP_SCOPE}. ` +
-          `Paste a valid delegated token in the "Direct Bearer Access Token" field on the Fabric page and try again. ` +
-          `Client-credentials (app-only) tokens and tokens issued for https://analysis.windows.net/powerbi/api/.default are rejected by this endpoint.`,
+        `Microsoft Fabric credentials are not configured for organization ${orgId}. ` +
+          `Provide an accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.`,
       )
     }
 
-    return this.acquireEntraAccessToken(orgId, settings)
+    const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(
+      tenantId,
+    )}/oauth2/v2.0/token`
+
+    const formBody = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      scope: settings.oauthScope,
+      grant_type: 'client_credentials',
+    })
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
+
+    try {
+      const res = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody.toString(),
+        signal: controller.signal,
+      })
+
+      const payload = (await res.json().catch(() => null)) as {
+        access_token?: string
+        expires_in?: number
+        error?: string
+        error_description?: string
+      } | null
+
+      if (!res.ok || !payload?.access_token) {
+        throw new BadGatewayException({
+          message:
+            payload?.error_description ||
+            payload?.error ||
+            `Microsoft Entra ID token request failed with status ${res.status}.`,
+          status: res.status,
+          details: payload,
+        })
+      }
+
+      const expiresInSec =
+        typeof payload.expires_in === 'number' && payload.expires_in > 0
+          ? payload.expires_in
+          : 3600
+
+      this.clientCredentialsCache.set(orgId, {
+        token: payload.access_token,
+        expiresAtMs: Date.now() + expiresInSec * 1000,
+      })
+
+      return payload.access_token
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw error
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new ServiceUnavailableException(
+          `Microsoft Entra ID token request timed out after ${this.requestTimeoutMs}ms.`,
+        )
+      }
+      throw new InternalServerErrorException(
+        'Failed to acquire Microsoft Entra ID access token.',
+      )
+    } finally {
+      clearTimeout(timer)
+    }
   }
+
+  /**
+   * Acquire a delegated Fabric MCP token for the given user via
+   * MicrosoftTokenService (server-side MSAL cache).
+   */
+  private async acquireDelegatedFabricToken(
+    actorId: string,
+    settings: ResolvedFabricSettings,
+  ): Promise<string> {
+    const tenantId = this.resolveTenantId(settings)
+
+    if (!tenantId) {
+      throw new ServiceUnavailableException(
+        'No Microsoft tenant ID is configured. Set ENTRA_TENANT_ID (env) or ' +
+          'save PBI_TENANT_ID / ENTRA_TENANT_ID in the Fabric configuration.',
+      )
+    }
+
+    try {
+      return await this.microsoftTokenService.getAccessTokenForFabric(
+        actorId,
+        tenantId,
+      )
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.logger.warn(
+        `Delegated Fabric MCP token acquisition failed for user ${actorId} ` +
+          `(tenant=${tenantId}): ${detail}`,
+      )
+      throw new ServiceUnavailableException(
+        `Unable to acquire a delegated Fabric MCP token automatically. ` +
+          `The user must sign in with Microsoft again so the scope ` +
+          `${DEFAULT_FABRIC_MCP_SCOPE} is granted and cached. ` +
+          `Alternatively, paste a valid delegated token in the ` +
+          `"Direct Bearer Access Token" field on the Fabric page. ` +
+          `Underlying error: ${detail}`,
+      )
+    }
+  }
+
+  /**
+   * Resolves the token to use for a given MCP call.
+   *
+   * Precedence:
+   *   1. Explicit `accessToken` from the request — used as-is (endpoint-agnostic).
+   *   2. Hosted Fabric MCP (`api.fabric.microsoft.com/v1/mcp/powerbi`):
+   *      delegated user token via MicrosoftTokenService (MSAL).
+   *   3. Non-hosted / custom endpoint:
+   *      a. static token from env (PBI_ACCESS_TOKEN / FABRIC_MCP_ACCESS_TOKEN)
+   *      b. client-credentials token
+   */
+  private async resolveAccessToken(
+    orgId: string,
+    actorId: string,
+    settings: ResolvedFabricSettings,
+    overrideToken?: string,
+  ): Promise<ResolvedToken> {
+    if (overrideToken?.trim()) {
+      return { token: overrideToken.trim(), source: 'override' }
+    }
+
+    if (this.isHostedPowerBiConsumptionEndpoint(settings.mcpEndpoint)) {
+      const token = await this.acquireDelegatedFabricToken(actorId, settings)
+      return { token, source: 'msal-delegated' }
+    }
+
+    const staticToken = this.getConfiguredStaticAccessToken()
+    if (staticToken) {
+      return { token: staticToken, source: 'static-env' }
+    }
+
+    const token = await this.acquireClientCredentialsToken(orgId, settings)
+    return { token, source: 'client-credentials' }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Tool argument normalization                                             */
+  /* ---------------------------------------------------------------------- */
 
   private normalizeToolArguments(
     rawArgs: Record<string, unknown> | undefined,
@@ -707,9 +813,7 @@ export class FabricService {
     arguments: Record<string, unknown>
     effectiveWorkspaceId: string | undefined
   } {
-    const args: Record<string, unknown> = {
-      ...(rawArgs ?? {}),
-    }
+    const args: Record<string, unknown> = { ...(rawArgs ?? {}) }
 
     const effectiveWorkspaceId =
       workspaceIdOverride?.trim() ||
@@ -726,11 +830,12 @@ export class FabricService {
       args.semanticModelId = modelId
     }
 
-    return {
-      arguments: args,
-      effectiveWorkspaceId,
-    }
+    return { arguments: args, effectiveWorkspaceId }
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* MCP RPC                                                                 */
+  /* ---------------------------------------------------------------------- */
 
   async sendMcpRpc<T = unknown>(
     orgId: string,
@@ -738,13 +843,14 @@ export class FabricService {
     dto: FabricMcpRequestDto,
   ): Promise<JsonRpcResponse<T>> {
     const settings = await this.resolveSettings(orgId)
-    const accessToken = await this.resolveAccessToken(
+    const resolved = await this.resolveAccessToken(
       orgId,
+      actorId,
       settings,
       dto.accessToken,
     )
-    const rpcId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 
+    const rpcId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const workspaceId =
       dto.workspaceId?.trim() || settings.pbiWorkspaceId || undefined
 
@@ -756,7 +862,7 @@ export class FabricService {
     }
 
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${accessToken}`,
+      Authorization: `Bearer ${resolved.token}`,
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     }
@@ -764,7 +870,6 @@ export class FabricService {
     if (workspaceId) {
       headers['x-ms-workspace-id'] = workspaceId
     }
-
     if (dto.tmdlVersion?.trim()) {
       headers['x-tmdl-version'] = dto.tmdlVersion.trim()
     }
@@ -796,21 +901,26 @@ export class FabricService {
         this.logger.warn(
           {
             orgId,
+            actorId,
+            tokenSource: resolved.source,
             status: response.status,
             wwwAuthenticate,
             details: parsedBody,
           },
           `Fabric Power BI MCP responded with HTTP ${response.status} for org ${orgId}`,
         )
+
         const isHostedPowerBiMcp = this.isHostedPowerBiConsumptionEndpoint(
           settings.mcpEndpoint,
         )
         const message =
           response.status === 401 && isHostedPowerBiMcp
             ? `Microsoft Fabric rejected the access token (401 Unauthorized). ` +
-              `Ensure the token is a delegated Microsoft Entra user token scoped to ${DEFAULT_FABRIC_MCP_SCOPE} ` +
-              `and that the user has consented to the required delegated Power BI permissions (e.g., Workspace.Read.All, Dataset.Read.All). ` +
-              `Client-credentials tokens are not accepted by this endpoint.`
+              `Token source: ${resolved.source}. ` +
+              `The hosted Fabric MCP endpoint requires a delegated Microsoft Entra user token scoped to ${DEFAULT_FABRIC_MCP_SCOPE}. ` +
+              `Make sure the user has signed in with Microsoft and consented to the Fabric scope, ` +
+              `or paste a fresh delegated token in the "Direct Bearer Access Token" field. ` +
+              `Client-credentials tokens and tokens minted for https://analysis.windows.net/powerbi/api/.default are rejected by this endpoint.`
             : `Fabric Power BI MCP request failed with status ${response.status}.`
 
         throw new BadGatewayException({
@@ -829,6 +939,7 @@ export class FabricService {
         entityId: rpcId,
         metadata: {
           method: dto.method.trim(),
+          tokenSource: resolved.source,
           workspaceId: workspaceId ?? null,
           semanticModelId: settings.pbiDatasetId ?? null,
           tmdlVersion: dto.tmdlVersion?.trim() ?? null,
@@ -843,11 +954,7 @@ export class FabricService {
         return parsedBody as JsonRpcResponse<T>
       }
 
-      return {
-        jsonrpc: '2.0',
-        id: rpcId,
-        result: parsedBody as T,
-      }
+      return { jsonrpc: '2.0', id: rpcId, result: parsedBody as T }
     } catch (error) {
       if (error instanceof HttpException) {
         throw error
@@ -890,11 +997,7 @@ export class FabricService {
   async callTool(orgId: string, actorId: string, dto: CallFabricToolDto) {
     const settings = await this.resolveSettings(orgId)
     const { arguments: normalizedArgs, effectiveWorkspaceId } =
-      this.normalizeToolArguments(
-        dto.arguments,
-        settings,
-        dto.workspaceId,
-      )
+      this.normalizeToolArguments(dto.arguments, settings, dto.workspaceId)
 
     return this.sendMcpRpc(orgId, actorId, {
       method: 'tools/call',
@@ -908,25 +1011,62 @@ export class FabricService {
     })
   }
 
-  async getConnectionStatus(orgId: string, probe = true) {
+  /* ---------------------------------------------------------------------- */
+  /* Connection status                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Reports whether the current user can call the Fabric MCP endpoint right
+   * now.
+   *
+   * For the hosted Fabric MCP endpoint this method performs a **silent**
+   * token probe against MicrosoftTokenService. If the user has signed in
+   * with Microsoft and the Fabric scope was granted, `hasDefaultToken` is
+   * `true` and the frontend can sync tools without a manual paste.
+   *
+   * For custom endpoints, `hasDefaultToken` reflects the availability of a
+   * static token or client-credentials configuration.
+   */
+  async getConnectionStatus(orgId: string, actorId: string, probe = true) {
     await this.ensureOrganization(orgId)
 
     const [semanticModelCount, settings] = await Promise.all([
-      this.prisma.semanticModel.count({
-        where: { organizationId: orgId },
-      }),
+      this.prisma.semanticModel.count({ where: { organizationId: orgId } }),
       this.resolveSettings(orgId),
     ])
-
-    const hasServicePrincipal = Boolean(
-      (settings.pbiTenantId || settings.entraTenantId) &&
-        (settings.pbiClientId || settings.entraClientId) &&
-        (settings.pbiClientSecret || settings.entraClientSecret),
-    )
 
     const requiresDelegatedUserToken = this.isHostedPowerBiConsumptionEndpoint(
       settings.mcpEndpoint,
     )
+    const hasServicePrincipal = Boolean(
+      this.resolveTenantId(settings) &&
+        (settings.pbiClientId || settings.entraClientId) &&
+        (settings.pbiClientSecret || settings.entraClientSecret),
+    )
+
+    let hasDelegatedToken = false
+    let delegatedTokenError: string | null = null
+
+    if (requiresDelegatedUserToken) {
+      const tenantId = this.resolveTenantId(settings)
+      if (tenantId) {
+        try {
+          await this.microsoftTokenService.getAccessTokenForFabric(
+            actorId,
+            tenantId,
+          )
+          hasDelegatedToken = true
+        } catch (error) {
+          delegatedTokenError =
+            error instanceof Error ? error.message : String(error)
+        }
+      } else {
+        delegatedTokenError =
+          'No Microsoft tenant ID configured (ENTRA_TENANT_ID / PBI_TENANT_ID).'
+      }
+    }
+
+    const hasStaticToken = Boolean(this.getConfiguredStaticAccessToken())
 
     return {
       organizationId: orgId,
@@ -935,12 +1075,22 @@ export class FabricService {
       schemaTool: settings.schemaTool,
       oauthScope: settings.oauthScope,
       configSource: settings.source,
-      // For the hosted Power BI endpoint, a static token is never considered
-      // a default credential because it could be a client-credentials token.
-      hasDefaultToken: false,
-      hasServicePrincipal,
       requiresDelegatedUserToken,
-      hasAccessTokenConfigured: false,
+      hasServicePrincipal,
+
+      /**
+       * True when the backend can obtain a usable token **without** the user
+       * pasting one. For the hosted endpoint this means MSAL has a Fabric
+       * token cached for the current user.
+       */
+      hasDefaultToken: requiresDelegatedUserToken
+        ? hasDelegatedToken
+        : hasStaticToken || hasServicePrincipal,
+
+      hasAccessTokenConfigured: hasDelegatedToken || hasStaticToken,
+
+      ...(delegatedTokenError ? { delegatedTokenError } : {}),
+
       pbiWorkspaceId: settings.pbiWorkspaceId,
       pbiDatasetId: settings.pbiDatasetId,
       semanticModelId: settings.pbiDatasetId,
