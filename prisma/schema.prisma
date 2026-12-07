@@ -36,6 +36,12 @@ enum AiProvider {
   DEEPSEEK
 }
 
+enum ChatRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
 model Organization {
   id        String   @id @default(uuid(7))
   name      String
@@ -55,6 +61,7 @@ model Organization {
   measures         Measure[]
   glossaryTerms    GlossaryTerm[]
   auditLogs        AuditLog[]
+  chatSessions     ChatSession[]
 
   @@map("organizations")
 }
@@ -259,6 +266,7 @@ model User {
   microsoftOAuthTokens MicrosoftOAuthToken[]
   oktaIdentities       OktaIdentity[]
   passwordResetTokens  PasswordResetToken[]
+  chatSessions         ChatSession[]
 
   @@map("users")
 }
@@ -358,6 +366,7 @@ model SemanticModel {
   organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   measures      Measure[]
   tmdlDocuments TmdlDocument[]
+  chatSessions  ChatSession[]
 
   @@unique([organizationId, name])
   @@index([organizationId, status])
@@ -415,4 +424,44 @@ model AuditLog {
 
   @@index([organizationId, createdAt])
   @@map("audit_logs")
+}
+
+model ChatSession {
+  id              String   @id @default(uuid(7))
+  organizationId  String
+  userId          String?
+  semanticModelId String?
+  title           String
+  isPinned        Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  semanticModel SemanticModel? @relation(fields: [semanticModelId], references: [id], onDelete: SetNull)
+  messages      ChatMessage[]
+
+  @@index([organizationId, updatedAt])
+  @@index([organizationId, userId, updatedAt])
+  @@index([organizationId, semanticModelId])
+  @@map("chat_sessions")
+}
+
+model ChatMessage {
+  id             String   @id @default(uuid(7))
+  sessionId      String
+  organizationId String
+  role           ChatRole
+  content        String
+  providerUsed   String?
+  modelUsed      String?
+  sources        Json?
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  session ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@index([organizationId, createdAt])
+  @@map("chat_messages")
 }

@@ -1,8 +1,19 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { AuditService } from '../audit/audit.service'
-import type { GlossaryTerm, TmdlDocument } from '../generated/prisma/client'
+import type {
+  ChatMessage,
+  ChatSession,
+  GlossaryTerm,
+  Prisma,
+  TmdlDocument,
+} from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
-import { AskTmdlChatDto, ChatProvider } from './dto/chat.dto'
+import {
+  AskTmdlChatDto,
+  ChatProvider,
+  CreateChatSessionDto,
+  UpdateChatSessionDto,
+} from './dto/chat.dto'
 
 export type TmdlSourceReference = {
   documentId: string
@@ -13,7 +24,38 @@ export type TmdlSourceReference = {
   matchedObjects: string[]
 }
 
+export type ChatSessionSummary = {
+  id: string
+  organizationId: string
+  userId: string | null
+  semanticModelId: string | null
+  title: string
+  isPinned: boolean
+  messageCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export type StoredChatMessageView = {
+  id: string
+  sessionId: string
+  organizationId: string
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  providerUsed: string | null
+  modelUsed: string | null
+  sources: TmdlSourceReference[]
+  createdAt: string
+}
+
+export type ChatSessionDetail = ChatSessionSummary & {
+  messages: StoredChatMessageView[]
+}
+
 export type TmdlChatResponse = {
+  sessionId: string | null
+  userMessageId: string | null
+  assistantMessageId: string | null
   organizationId: string
   question: string
   providerUsed: 'gemini' | 'claude' | 'openai' | 'local-context'
@@ -54,6 +96,96 @@ export class ChatService {
 
     if (!org) {
       throw new NotFoundException('Organization not found.')
+    }
+  }
+
+  private async resolveValidUserId(actorId: string): Promise<string | null> {
+    const trimmed = actorId?.trim()
+    if (!trimmed || trimmed === 'system') {
+      return null
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: trimmed },
+      select: { id: true },
+    })
+
+    return user?.id ?? null
+  }
+
+  private async resolveValidSemanticModelId(
+    orgId: string,
+    semanticModelId?: string,
+  ): Promise<string | null> {
+    const trimmed = semanticModelId?.trim()
+    if (!trimmed) {
+      return null
+    }
+
+    const model = await this.prisma.semanticModel.findFirst({
+      where: {
+        id: trimmed,
+        organizationId: orgId,
+      },
+      select: { id: true },
+    })
+
+    return model?.id ?? null
+  }
+
+  private deriveSessionTitle(question: string, explicitTitle?: string): string {
+    const custom = explicitTitle?.trim()
+    if (custom) {
+      return custom.slice(0, 200)
+    }
+
+    const singleLine = question.replace(/\s+/g, ' ').trim()
+    if (singleLine.length <= 72) {
+      return singleLine
+    }
+    return `${singleLine.slice(0, 69)}...`
+  }
+
+  private parseStoredSources(raw: unknown): TmdlSourceReference[] {
+    if (!Array.isArray(raw)) {
+      return []
+    }
+    return raw.filter(
+      (item): item is TmdlSourceReference =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as TmdlSourceReference).documentId === 'string' &&
+        typeof (item as TmdlSourceReference).documentName === 'string',
+    )
+  }
+
+  private toSessionSummary(
+    session: ChatSession & { _count?: { messages: number } },
+  ): ChatSessionSummary {
+    return {
+      id: session.id,
+      organizationId: session.organizationId,
+      userId: session.userId,
+      semanticModelId: session.semanticModelId,
+      title: session.title,
+      isPinned: session.isPinned,
+      messageCount: session._count?.messages ?? 0,
+      createdAt: session.createdAt.toISOString(),
+      updatedAt: session.updatedAt.toISOString(),
+    }
+  }
+
+  private toMessageView(message: ChatMessage): StoredChatMessageView {
+    return {
+      id: message.id,
+      sessionId: message.sessionId,
+      organizationId: message.organizationId,
+      role: message.role.toLowerCase() as 'user' | 'assistant' | 'system',
+      content: message.content,
+      providerUsed: message.providerUsed,
+      modelUsed: message.modelUsed,
+      sources: this.parseStoredSources(message.sources),
+      createdAt: message.createdAt.toISOString(),
     }
   }
 
@@ -162,7 +294,7 @@ export class ChatService {
     const historySection =
       history.length > 0
         ? history
-            .slice(-6)
+            .slice(-10)
             .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
             .join('\n')
         : 'No prior messages.'
@@ -348,12 +480,258 @@ export class ChatService {
     return lines.join('\n')
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* Multi-tenant Chat Session CRUD                                         */
+  /* ---------------------------------------------------------------------- */
+
+  async createSession(
+    orgId: string,
+    actorId: string,
+    dto: CreateChatSessionDto,
+  ): Promise<ChatSessionSummary> {
+    await this.ensureOrganization(orgId)
+
+    const [userId, semanticModelId] = await Promise.all([
+      this.resolveValidUserId(actorId),
+      this.resolveValidSemanticModelId(orgId, dto.semanticModelId),
+    ])
+
+    const session = await this.prisma.chatSession.create({
+      data: {
+        organizationId: orgId,
+        userId,
+        semanticModelId,
+        title: dto.title?.trim() || 'New TMDL Conversation',
+      },
+      include: {
+        _count: { select: { messages: true } },
+      },
+    })
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'chat.session.create',
+      entity: 'chat_session',
+      entityId: session.id,
+      metadata: {
+        semanticModelId: session.semanticModelId,
+      },
+    })
+
+    return this.toSessionSummary(session)
+  }
+
+  async listSessions(
+    orgId: string,
+    options?: {
+      userId?: string
+      semanticModelId?: string
+      limit?: number
+    },
+  ): Promise<ChatSessionSummary[]> {
+    await this.ensureOrganization(orgId)
+
+    const limit =
+      options?.limit && options.limit > 0 ? Math.min(options.limit, 100) : 50
+
+    const sessions = await this.prisma.chatSession.findMany({
+      where: {
+        organizationId: orgId,
+        ...(options?.userId?.trim() ? { userId: options.userId.trim() } : {}),
+        ...(options?.semanticModelId?.trim()
+          ? { semanticModelId: options.semanticModelId.trim() }
+          : {}),
+      },
+      include: {
+        _count: { select: { messages: true } },
+      },
+      orderBy: [{ isPinned: 'desc' }, { updatedAt: 'desc' }],
+      take: limit,
+    })
+
+    return sessions.map((session) => this.toSessionSummary(session))
+  }
+
+  async getSession(
+    orgId: string,
+    sessionId: string,
+  ): Promise<ChatSessionDetail> {
+    await this.ensureOrganization(orgId)
+
+    const session = await this.prisma.chatSession.findFirst({
+      where: {
+        id: sessionId,
+        organizationId: orgId,
+      },
+      include: {
+        _count: { select: { messages: true } },
+        messages: {
+          where: { organizationId: orgId },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    })
+
+    if (!session) {
+      throw new NotFoundException(
+        `Chat session ${sessionId} not found in organization ${orgId}.`,
+      )
+    }
+
+    return {
+      ...this.toSessionSummary(session),
+      messages: session.messages.map((msg) => this.toMessageView(msg)),
+    }
+  }
+
+  async updateSession(
+    orgId: string,
+    sessionId: string,
+    actorId: string,
+    dto: UpdateChatSessionDto,
+  ): Promise<ChatSessionSummary> {
+    await this.ensureOrganization(orgId)
+
+    const existing = await this.prisma.chatSession.findFirst({
+      where: {
+        id: sessionId,
+        organizationId: orgId,
+      },
+      select: { id: true },
+    })
+
+    if (!existing) {
+      throw new NotFoundException(
+        `Chat session ${sessionId} not found in organization ${orgId}.`,
+      )
+    }
+
+    const updated = await this.prisma.chatSession.update({
+      where: { id: existing.id },
+      data: {
+        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+        ...(dto.isPinned !== undefined ? { isPinned: dto.isPinned } : {}),
+      },
+      include: {
+        _count: { select: { messages: true } },
+      },
+    })
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'chat.session.update',
+      entity: 'chat_session',
+      entityId: updated.id,
+      metadata: {
+        title: updated.title,
+        isPinned: updated.isPinned,
+      },
+    })
+
+    return this.toSessionSummary(updated)
+  }
+
+  async deleteSession(
+    orgId: string,
+    sessionId: string,
+    actorId: string,
+  ): Promise<void> {
+    await this.ensureOrganization(orgId)
+
+    const existing = await this.prisma.chatSession.findFirst({
+      where: {
+        id: sessionId,
+        organizationId: orgId,
+      },
+      select: { id: true },
+    })
+
+    if (!existing) {
+      throw new NotFoundException(
+        `Chat session ${sessionId} not found in organization ${orgId}.`,
+      )
+    }
+
+    await this.prisma.chatSession.delete({
+      where: { id: existing.id },
+    })
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'chat.session.delete',
+      entity: 'chat_session',
+      entityId: existing.id,
+    })
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Multi-tenant Ask & Persistent History                                  */
+  /* ---------------------------------------------------------------------- */
+
   async ask(
     orgId: string,
     actorId: string,
     dto: AskTmdlChatDto,
   ): Promise<TmdlChatResponse> {
     await this.ensureOrganization(orgId)
+
+    const shouldPersist = dto.persist !== false
+    let activeSessionId: string | null = null
+    let effectiveHistory: Array<{ role: 'user' | 'assistant'; content: string }> =
+      dto.history ?? []
+
+    if (dto.sessionId?.trim()) {
+      const existingSession = await this.prisma.chatSession.findFirst({
+        where: {
+          id: dto.sessionId.trim(),
+          organizationId: orgId,
+        },
+        include: {
+          messages: {
+            where: { organizationId: orgId },
+            orderBy: { createdAt: 'asc' },
+            take: 20,
+          },
+        },
+      })
+
+      if (!existingSession) {
+        throw new NotFoundException(
+          `Chat session ${dto.sessionId.trim()} not found in organization ${orgId}.`,
+        )
+      }
+
+      activeSessionId = existingSession.id
+
+      if (!dto.history || dto.history.length === 0) {
+        effectiveHistory = existingSession.messages
+          .filter((m) => m.role === 'USER' || m.role === 'ASSISTANT')
+          .map((m) => ({
+            role: m.role === 'USER' ? 'user' : 'assistant',
+            content: m.content,
+          }))
+      }
+    } else if (shouldPersist) {
+      const [userId, semanticModelId] = await Promise.all([
+        this.resolveValidUserId(actorId),
+        this.resolveValidSemanticModelId(orgId, dto.semanticModelId),
+      ])
+
+      const createdSession = await this.prisma.chatSession.create({
+        data: {
+          organizationId: orgId,
+          userId,
+          semanticModelId,
+          title: this.deriveSessionTitle(dto.question, dto.sessionTitle),
+        },
+        select: { id: true },
+      })
+
+      activeSessionId = createdSession.id
+    }
 
     const whereClause: {
       organizationId: string
@@ -423,7 +801,7 @@ export class ChatService {
       dto.question,
       ranked,
       normalizedGlossary,
-      dto.history ?? [],
+      effectiveHistory,
     )
 
     const preferredProvider: ChatProvider = dto.provider ?? 'auto'
@@ -468,14 +846,61 @@ export class ChatService {
       matchedObjects: doc.matchedObjects,
     }))
 
+    const providerUsed = llmResult?.provider ?? 'local-context'
+    const modelUsed = llmResult?.model ?? 'tmdl-parser-v1'
+    const generatedAtUtc = new Date().toISOString()
+
+    let userMessageId: string | null = null
+    let assistantMessageId: string | null = null
+
+    if (shouldPersist && activeSessionId) {
+      const prismaSources = JSON.parse(
+        JSON.stringify(sources),
+      ) as Prisma.InputJsonValue
+
+      const [savedUserMsg, savedAssistantMsg] = await this.prisma.$transaction([
+        this.prisma.chatMessage.create({
+          data: {
+            sessionId: activeSessionId,
+            organizationId: orgId,
+            role: 'USER',
+            content: dto.question,
+          },
+          select: { id: true },
+        }),
+        this.prisma.chatMessage.create({
+          data: {
+            sessionId: activeSessionId,
+            organizationId: orgId,
+            role: 'ASSISTANT',
+            content: answer,
+            providerUsed,
+            modelUsed,
+            sources: prismaSources,
+          },
+          select: { id: true },
+        }),
+        this.prisma.chatSession.update({
+          where: { id: activeSessionId },
+          data: { updatedAt: new Date() },
+        }),
+      ])
+
+      userMessageId = savedUserMsg.id
+      assistantMessageId = savedAssistantMsg.id
+    }
+
     const response: TmdlChatResponse = {
+      sessionId: activeSessionId,
+      userMessageId,
+      assistantMessageId,
       organizationId: orgId,
       question: dto.question,
-      providerUsed: llmResult?.provider ?? 'local-context',
-      modelUsed: llmResult?.model ?? 'tmdl-parser-v1',
+      providerUsed,
+      modelUsed,
       answer,
       sources,
-      generatedAtUtc: new Date().toISOString(),
+      generatedAtUtc,
     }
 
     await this.audit.record({
@@ -483,11 +908,13 @@ export class ChatService {
       actorId,
       action: 'chat.ask_tmdl',
       entity: 'chat',
-      entityId: orgId,
+      entityId: activeSessionId ?? orgId,
       metadata: {
+        sessionId: activeSessionId,
         providerUsed: response.providerUsed,
         modelUsed: response.modelUsed,
         sourcesCount: sources.length,
+        persisted: Boolean(activeSessionId && shouldPersist),
       },
     })
 

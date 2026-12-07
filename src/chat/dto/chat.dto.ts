@@ -1,10 +1,12 @@
 import { Type } from 'class-transformer'
 import {
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -30,6 +32,19 @@ export class AskTmdlChatDto {
   @MinLength(1)
   @MaxLength(4000)
   question!: string
+
+  @IsOptional()
+  @IsUUID()
+  sessionId?: string
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  sessionTitle?: string
+
+  @IsOptional()
+  @IsBoolean()
+  persist?: boolean
 
   @IsOptional()
   @IsString()
@@ -66,4 +81,28 @@ export class AskTmdlChatDto {
   @ValidateNested({ each: true })
   @Type(() => ChatMessageDto)
   history?: ChatMessageDto[]
+}
+
+export class CreateChatSessionDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  title?: string
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  semanticModelId?: string
+}
+
+export class UpdateChatSessionDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  title?: string
+
+  @IsOptional()
+  @IsBoolean()
+  isPinned?: boolean
 }
