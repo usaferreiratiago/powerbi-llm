@@ -43,6 +43,8 @@ function makeEncryptedTestValue(plainText: string, seed: string): string {
 
 const DELEGATED_FABRIC_TOKEN = 'msal-delegated-fabric-token'
 const FABRIC_SCOPE = 'https://api.fabric.microsoft.com/.default'
+const TEST_JWT_SECRET = 'test-jwt-secret-key-for-fabric-e2e-suite'
+const TEST_JWT_TTL_SECONDS = '3600'
 const TEST_OAUTH_ENCRYPTION_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef'
 
@@ -157,6 +159,8 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       async () => DELEGATED_FABRIC_TOKEN,
     )
 
+    process.env.JWT_SECRET = TEST_JWT_SECRET
+    process.env.JWT_TTL_SECONDS = TEST_JWT_TTL_SECONDS
     process.env.OAUTH_TOKEN_ENCRYPTION_KEY = TEST_OAUTH_ENCRYPTION_KEY
     process.env.FABRIC_POWERBI_MCP_URL =
       'https://api.fabric.microsoft.com/v1/mcp/powerbi'
@@ -175,6 +179,8 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       await app.close()
       app = undefined
     }
+    delete process.env.JWT_SECRET
+    delete process.env.JWT_TTL_SECONDS
     delete process.env.OAUTH_TOKEN_ENCRYPTION_KEY
     delete process.env.FABRIC_POWERBI_MCP_URL
     delete process.env.FABRIC_MCP_TIMEOUT_MS
