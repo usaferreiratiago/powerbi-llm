@@ -9,7 +9,11 @@ import {
   jest,
 } from '@jest/globals'
 import request from 'supertest'
-import type { TmdlChatResponse } from '../src/chat/chat.service'
+import type {
+  ChatSessionDetail,
+  ChatSessionSummary,
+  TmdlChatResponse,
+} from '../src/chat/chat.service'
 import { TestContext, closeTestApp, createTestApp } from './utils/app'
 import { bearer, registerUser } from './utils/auth'
 import { cleanDb } from './utils/db'
@@ -41,7 +45,7 @@ const INVENTORY_TMDL = `table STOCK_SNAPSHOT
 \t\tsummarizeBy: sum
 \t\tsourceColumn: UnitsOnHand`
 
-describe('TMDL AI Chat endpoint (e2e)', () => {
+describe('TMDL AI Chat & Multi-Tenant Session Persistence (e2e)', () => {
   let ctx: TestContext
 
   beforeAll(async () => {
@@ -60,7 +64,7 @@ describe('TMDL AI Chat endpoint (e2e)', () => {
     await closeTestApp(ctx)
   })
 
-  it('answers questions using TMDL context and glossary terms and records an audit log', async () => {
+  it('answers questions using TMDL context and glossary terms, persists the session, and records an audit log', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
@@ -112,6 +116,9 @@ describe('TMDL AI Chat endpoint (e2e)', () => {
 
     const body = res.body as TmdlChatResponse
     expect(body.organizationId).toBe(user.organizationId)
+    expect(body.sessionId).toBeTruthy()
+    expect(body.userMessageId).toBeTruthy()
+    expect(body.assistantMessageId).toBeTruthy()
     expect(body.question).toBe(
       'Which measure calculates Net Sales in sales.tmdl?',
     )
@@ -122,13 +129,199 @@ describe('TMDL AI Chat endpoint (e2e)', () => {
     expect(body.sources[0].documentName).toBe('sales.tmdl')
     expect(body.sources[0].matchedObjects).toContain('Net Sales')
 
+    // Continue the conversation in the same session without passing explicit history
+    const followUpRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/chat/ask`)
+      .set(bearer(user.accessToken))
+      .send({
+        sessionId: body.sessionId,
+        question: 'What column does it aggregate?',
+        provider: 'auto',
+      })
+      .expect(201)
+
+    const followUpBody = followUpRes.body as TmdlChatResponse
+    expect(followUpBody.sessionId).toBe(body.sessionId)
+    expect(followUpBody.userMessageId).toBeTruthy()
+    expect(followUpBody.assistantMessageId).toBeTruthy()
+
+    // Retrieve full persisted conversation history
+    const sessionDetailRes = await request(ctx.app.getHttpServer())
+      .get(
+        `/api/v1/organizations/${user.organizationId}/chat/sessions/${body.sessionId}`,
+      )
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    const detail = sessionDetailRes.body as ChatSessionDetail
+    expect(detail.id).toBe(body.sessionId)
+    expect(detail.organizationId).toBe(user.organizationId)
+    expect(detail.messageCount).toBe(4)
+    expect(detail.messages).toHaveLength(4)
+    expect(detail.messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+    ])
+    expect(detail.messages[0].content).toBe(
+      'Which measure calculates Net Sales in sales.tmdl?',
+    )
+    expect(detail.messages[1].sources[0].documentName).toBe('sales.tmdl')
+    expect(detail.messages[2].content).toBe('What column does it aggregate?')
+
     const auditLogs = await ctx.prisma.auditLog.findMany({
       where: {
         organizationId: user.organizationId,
         action: 'chat.ask_tmdl',
       },
     })
-    expect(auditLogs).toHaveLength(1)
+    expect(auditLogs).toHaveLength(2)
+  })
+
+  it('supports creating, listing, updating, and deleting chat sessions and respects persist=false', async () => {
+    const user = await registerUser(ctx.app)
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
+      .set(bearer(user.accessToken))
+      .send({
+        name: 'inventory.tmdl',
+        rawContent: INVENTORY_TMDL,
+      })
+      .expect(201)
+
+    // Create an empty session explicitly
+    const createRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/chat/sessions`)
+      .set(bearer(user.accessToken))
+      .send({ title: 'Inventory Review' })
+      .expect(201)
+
+    const createdSession = createRes.body as ChatSessionSummary
+    expect(createdSession.title).toBe('Inventory Review')
+    expect(createdSession.isPinned).toBe(false)
+    expect(createdSession.messageCount).toBe(0)
+
+    // Stateless ask (persist: false) should not create a session
+    const statelessRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/chat/ask`)
+      .set(bearer(user.accessToken))
+      .send({
+        question: 'How many on hand units exist?',
+        persist: false,
+      })
+      .expect(201)
+
+    const statelessBody = statelessRes.body as TmdlChatResponse
+    expect(statelessBody.sessionId).toBeNull()
+    expect(statelessBody.userMessageId).toBeNull()
+    expect(statelessBody.assistantMessageId).toBeNull()
+
+    // Rename and pin the session
+    const patchRes = await request(ctx.app.getHttpServer())
+      .patch(
+        `/api/v1/organizations/${user.organizationId}/chat/sessions/${createdSession.id}`,
+      )
+      .set(bearer(user.accessToken))
+      .send({ title: 'Pinned Inventory Audit', isPinned: true })
+      .expect(200)
+
+    const updatedSession = patchRes.body as ChatSessionSummary
+    expect(updatedSession.title).toBe('Pinned Inventory Audit')
+    expect(updatedSession.isPinned).toBe(true)
+
+    // List sessions for the organization
+    const listRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/chat/sessions`)
+      .query({ mine: 'true' })
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    const listBody = listRes.body as { items: ChatSessionSummary[] }
+    expect(listBody.items).toHaveLength(1)
+    expect(listBody.items[0].id).toBe(createdSession.id)
+    expect(listBody.items[0].isPinned).toBe(true)
+
+    // Delete session
+    await request(ctx.app.getHttpServer())
+      .delete(
+        `/api/v1/organizations/${user.organizationId}/chat/sessions/${createdSession.id}`,
+      )
+      .set(bearer(user.accessToken))
+      .expect(204)
+
+    await request(ctx.app.getHttpServer())
+      .get(
+        `/api/v1/organizations/${user.organizationId}/chat/sessions/${createdSession.id}`,
+      )
+      .set(bearer(user.accessToken))
+      .expect(404)
+  })
+
+  it('enforces multi-tenant isolation across organizations for sessions and messages', async () => {
+    const tenantA = await registerUser(ctx.app, {
+      email: 'tenant-a@example.com',
+      organizationName: 'Tenant A Corp',
+    })
+    const tenantB = await registerUser(ctx.app, {
+      email: 'tenant-b@example.com',
+      organizationName: 'Tenant B Corp',
+    })
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${tenantA.organizationId}/tmdl`)
+      .set(bearer(tenantA.accessToken))
+      .send({
+        name: 'sales.tmdl',
+        rawContent: SALES_TMDL,
+      })
+      .expect(201)
+
+    const askTenantA = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${tenantA.organizationId}/chat/ask`)
+      .set(bearer(tenantA.accessToken))
+      .send({
+        question: 'Explain Net Sales',
+        sessionTitle: 'Confidential Tenant A Session',
+      })
+      .expect(201)
+
+    const sessionAId = (askTenantA.body as TmdlChatResponse).sessionId!
+    expect(sessionAId).toBeTruthy()
+
+    // Tenant B listing their own sessions must not see Tenant A's session
+    const listTenantB = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${tenantB.organizationId}/chat/sessions`)
+      .set(bearer(tenantB.accessToken))
+      .expect(200)
+
+    expect((listTenantB.body as { items: ChatSessionSummary[] }).items).toEqual(
+      [],
+    )
+
+    // Tenant B trying to read or append to Tenant A's session under Tenant B's orgId gets 404
+    await request(ctx.app.getHttpServer())
+      .get(
+        `/api/v1/organizations/${tenantB.organizationId}/chat/sessions/${sessionAId}`,
+      )
+      .set(bearer(tenantB.accessToken))
+      .expect(404)
+
+    await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${tenantB.organizationId}/chat/ask`)
+      .set(bearer(tenantB.accessToken))
+      .send({
+        sessionId: sessionAId,
+        question: 'Cross-tenant hijack attempt',
+      })
+      .expect(404)
+
+    // Tenant B calling Tenant A's organization route is blocked by OrgAccessGuard
+    await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${tenantA.organizationId}/chat/sessions`)
+      .set(bearer(tenantB.accessToken))
+      .expect(403)
   })
 
   it('rejects invalid UUIDs and returns 404 for unknown organizations', async () => {
