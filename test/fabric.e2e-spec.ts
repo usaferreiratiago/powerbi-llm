@@ -9,11 +9,8 @@ import {
   jest,
 } from '@jest/globals'
 import {
-  BadGatewayException,
   ExecutionContext,
-  HttpException,
   INestApplication,
-  ServiceUnavailableException,
   ValidationPipe,
   VersioningType,
 } from '@nestjs/common'
@@ -22,8 +19,8 @@ import { Test } from '@nestjs/testing'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import request from 'supertest'
 import { AuditService } from '../src/audit/audit.service'
+import { MicrosoftTokenService } from '../src/auth/microsoft/microsoft-token.service'
 import { OrgAccessGuard } from '../src/common/guards/org-access.guard'
-import { FabricController } from '../src/fabric/fabric.controller'
 import { FabricModule } from '../src/fabric/fabric.module'
 import { FabricService } from '../src/fabric/fabric.service'
 import { PrismaService } from '../src/prisma/prisma.service'
@@ -45,6 +42,9 @@ function makeEncryptedTestValue(plainText: string, seed: string): string {
   return `enc:v1:${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`
 }
 
+const DELEGATED_FABRIC_TOKEN = 'msal-delegated-fabric-token'
+const FABRIC_SCOPE = 'https://api.fabric.microsoft.com/.default'
+
 describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
   let app: INestApplication
   let originalFetch: typeof global.fetch
@@ -55,10 +55,12 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
   let fabricConfigFindUniqueMock: AsyncMock
   let fabricConfigUpsertMock: AsyncMock
   let fabricConfigDeleteMock: AsyncMock
+  let getAccessTokenForFabricMock: AsyncMock
 
   const orgId = '01a22c59-0b0a-7139-9a14-3603e1deac61'
   const otherOrgId = '01a22c59-0b0a-7139-9a14-3603e1deac99'
   const actorId = 'user-123e4567-e89b-12d3-a456-426614174000'
+  const tenantId = 'tenant-123e4567-e89b-12d3-a456-426614174000'
   const encryptionSeed = 'e2e-fabric-encryption-seed'
 
   const createTestApp = async () => {
@@ -88,6 +90,10 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       .overrideProvider(AuditService)
       .useValue({
         record: auditRecordMock,
+      })
+      .overrideProvider(MicrosoftTokenService)
+      .useValue({
+        getAccessTokenForFabric: getAccessTokenForFabricMock,
       })
       .overrideGuard(OrgAccessGuard)
       .useValue({
@@ -146,12 +152,15 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
       organizationId: orgId,
     }))
+    getAccessTokenForFabricMock = jest.fn(
+      async () => DELEGATED_FABRIC_TOKEN,
+    )
 
     process.env.FABRIC_POWERBI_MCP_URL =
       'https://api.fabric.microsoft.com/v1/mcp/powerbi'
-    process.env.FABRIC_MCP_ACCESS_TOKEN = 'env-fabric-bearer-token'
     process.env.FABRIC_MCP_TIMEOUT_MS = '5000'
     process.env.FABRIC_ENCRYPTION_KEY = encryptionSeed
+    process.env.ENTRA_TENANT_ID = tenantId
 
     fetchMock = jest.fn()
     global.fetch = fetchMock as unknown as typeof global.fetch
@@ -162,13 +171,20 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
   afterEach(async () => {
     await app.close()
     delete process.env.FABRIC_POWERBI_MCP_URL
-    delete process.env.FABRIC_MCP_ACCESS_TOKEN
     delete process.env.FABRIC_MCP_TIMEOUT_MS
     delete process.env.FABRIC_ENCRYPTION_KEY
+    delete process.env.ENTRA_TENANT_ID
+    delete process.env.FABRIC_MCP_ACCESS_TOKEN
+    delete process.env.PBI_ACCESS_TOKEN
+    delete process.env.MICROSOFT_FABRIC_TOKEN
   })
 
+  /* ====================================================================== */
+  /* GET /status                                                            */
+  /* ====================================================================== */
+
   describe('GET /api/v1/organizations/:orgId/fabric/status', () => {
-    it('returns Fabric MCP connection status and organization semantic model count', async () => {
+    it('reports delegated-token readiness and organization semantic model count', async () => {
       const response = await request(app.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/status`)
         .query({ probe: 'true' })
@@ -184,16 +200,22 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       expect(fabricConfigFindUniqueMock).toHaveBeenCalledWith({
         where: { organizationId: orgId },
       })
-      expect(response.body).toEqual({
+      // The hosted endpoint probes MSAL for the current user.
+      expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
+        actorId,
+        tenantId,
+      )
+
+      expect(response.body).toMatchObject({
         organizationId: orgId,
         endpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
         queryTool: 'ExecuteQuery',
         schemaTool: 'GetSemanticModelSchema',
-        oauthScope: 'https://analysis.windows.net/powerbi/api/.default',
+        oauthScope: FABRIC_SCOPE,
         configSource: 'environment',
-        hasDefaultToken: true,
-        hasServicePrincipal: false,
         requiresDelegatedUserToken: true,
+        hasServicePrincipal: false,
+        hasDefaultToken: true,
         hasAccessTokenConfigured: true,
         pbiWorkspaceId: null,
         pbiDatasetId: null,
@@ -201,11 +223,49 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         semanticModelCount: 3,
         probeRequested: true,
       })
+      // MSAL succeeded — no error is reported.
+      expect(response.body.delegatedTokenError).toBeUndefined()
     })
 
-    it('returns 404 when organization does not exist', async () => {
+    it('reports hasDefaultToken=false and delegatedTokenError when MSAL has no cached token', async () => {
+      getAccessTokenForFabricMock.mockRejectedValueOnce(
+        new Error('MSAL cache is empty'),
+      )
+
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/organizations/${orgId}/fabric/status`)
+        .query({ probe: 'true' })
+        .expect(200)
+
+      expect(response.body.hasDefaultToken).toBe(false)
+      expect(response.body.hasAccessTokenConfigured).toBe(false)
+      expect(response.body.delegatedTokenError).toMatch(/MSAL cache is empty/)
+    })
+
+    it('reports hasDefaultToken=false when no tenant ID is configured', async () => {
+      delete process.env.ENTRA_TENANT_ID
+      // Rebuild the app so ConfigService re-reads the env.
+      await app.close()
+      app = await createTestApp()
+
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/organizations/${orgId}/fabric/status`)
+        .query({ probe: 'true' })
+        .expect(200)
+
+      expect(response.body.hasDefaultToken).toBe(false)
+      expect(response.body.delegatedTokenError).toMatch(
+        /No Microsoft tenant ID/i,
+      )
+      // MSAL should not be called when the tenant is missing.
+      expect(getAccessTokenForFabricMock).not.toHaveBeenCalled()
+    })
+
+    it('returns 404 when the organization does not exist', async () => {
       await request(app.getHttpServer())
-        .get('/api/v1/organizations/01a22c59-0b0a-7139-9a14-3603e1deac00/fabric/status')
+        .get(
+          '/api/v1/organizations/01a22c59-0b0a-7139-9a14-3603e1deac00/fabric/status',
+        )
         .expect(404)
     })
 
@@ -216,8 +276,12 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
   })
 
+  /* ====================================================================== */
+  /* GET / PUT / DELETE /config                                             */
+  /* ====================================================================== */
+
   describe('GET, PUT & DELETE /api/v1/organizations/:orgId/fabric/config', () => {
-    it('returns default environment-backed Fabric configuration when no DB row exists', async () => {
+    it('returns default environment-backed configuration when no DB row exists', async () => {
       const response = await request(app.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/config`)
         .expect(200)
@@ -229,11 +293,12 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         mcpEndpoint: 'https://api.fabric.microsoft.com/v1/mcp/powerbi',
         queryTool: 'ExecuteQuery',
         schemaTool: 'GetSemanticModelSchema',
+        oauthScope: FABRIC_SCOPE,
         isActive: true,
       })
     })
 
-    it('upserts Entra ID and Power BI configuration scoped to the organization and records an audit log', async () => {
+    it('upserts Entra ID and Power BI configuration and records an audit log', async () => {
       fabricConfigFindUniqueMock
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce({
@@ -255,7 +320,10 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
           entraRedirectUri: 'http://localhost:53100/callback',
           pbiTenantId: makeEncryptedTestValue('pbi-tenant-id', encryptionSeed),
           pbiClientId: makeEncryptedTestValue('pbi-client-id', encryptionSeed),
-          pbiClientSecret: makeEncryptedTestValue('pbi-secret2', encryptionSeed),
+          pbiClientSecret: makeEncryptedTestValue(
+            'pbi-secret2',
+            encryptionSeed,
+          ),
           pbiClientSecretHint: '••••ret2',
           pbiWorkspaceId: makeEncryptedTestValue('ws-123', encryptionSeed),
           pbiDatasetId: makeEncryptedTestValue('ds-456', encryptionSeed),
@@ -294,7 +362,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       )
     })
 
-    it('deletes saved Fabric configuration for the organization and records an audit log', async () => {
+    it('deletes saved configuration and records an audit log', async () => {
       fabricConfigFindUniqueMock.mockResolvedValueOnce({
         id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
         organizationId: orgId,
@@ -318,8 +386,12 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
   })
 
+  /* ====================================================================== */
+  /* POST /mcp/tools/list                                                   */
+  /* ====================================================================== */
+
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/tools/list', () => {
-    it('forwards tools/list JSON-RPC request with default bearer token and records audit log', async () => {
+    it('uses a delegated MSAL token for the hosted Fabric MCP endpoint', async () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
@@ -345,13 +417,19 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         .send({ workspaceId: 'ws-123', tmdlVersion: 'enriched' })
         .expect(200)
 
+      // Hosted endpoint → MSAL is consulted with the actor + tenant.
+      expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
+        actorId,
+        tenantId,
+      )
+
       expect(fetchMock).toHaveBeenCalledTimes(1)
       const [calledUrl, calledInit] = fetchMock.mock.calls[0]
       expect(calledUrl).toBe('https://api.fabric.microsoft.com/v1/mcp/powerbi')
       expect(calledInit?.method).toBe('POST')
 
       const headers = calledInit?.headers as Record<string, string>
-      expect(headers.Authorization).toBe('Bearer env-fabric-bearer-token')
+      expect(headers.Authorization).toBe(`Bearer ${DELEGATED_FABRIC_TOKEN}`)
       expect(headers['x-ms-workspace-id']).toBe('ws-123')
       expect(headers['x-tmdl-version']).toBe('enriched')
 
@@ -371,8 +449,12 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
   })
 
+  /* ====================================================================== */
+  /* POST /mcp/tools/call                                                   */
+  /* ====================================================================== */
+
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/tools/call', () => {
-    it('executes ExecuteQuery using request accessToken override when supplied', async () => {
+    it('uses the request accessToken override without consulting MSAL', async () => {
       fetchMock.mockImplementation(async () => ({
         ok: true,
         status: 200,
@@ -400,6 +482,9 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         })
         .expect(200)
 
+      // Override short-circuits MSAL.
+      expect(getAccessTokenForFabricMock).not.toHaveBeenCalled()
+
       const [, calledInit] = fetchMock.mock.calls[0]
       const headers = calledInit?.headers as Record<string, string>
       expect(headers.Authorization).toBe('Bearer override-fabric-token')
@@ -424,8 +509,13 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         .expect(400)
 
       expect(fetchMock).not.toHaveBeenCalled()
+      expect(getAccessTokenForFabricMock).not.toHaveBeenCalled()
     })
   })
+
+  /* ====================================================================== */
+  /* POST /mcp/rpc                                                          */
+  /* ====================================================================== */
 
   describe('POST /api/v1/organizations/:orgId/fabric/mcp/rpc', () => {
     it('sends a custom JSON-RPC 2.0 payload and returns the MCP response', async () => {
@@ -453,28 +543,26 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         .expect(200)
 
       expect(response.body.result).toEqual({ capabilities: { tools: {} } })
+      expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
+        actorId,
+        tenantId,
+      )
     })
 
-    it('returns 503 when no Fabric access token or credentials are configured or provided', async () => {
-      delete process.env.FABRIC_MCP_ACCESS_TOKEN
-      delete process.env.MICROSOFT_FABRIC_TOKEN
-      delete process.env.PBI_ACCESS_TOKEN
+    it('returns 503 when MSAL cannot supply a delegated Fabric token', async () => {
+      getAccessTokenForFabricMock.mockRejectedValueOnce(
+        new Error('No delegated token in cache'),
+      )
 
-      const service = app.get(FabricService)
-      const controller = app.get(FabricController)
-      expect(controller).toBeDefined()
-      expect(service).toBeDefined()
-      expect(ServiceUnavailableException.prototype).toBeInstanceOf(HttpException)
-
-      await app.close()
-      app = await createTestApp()
-
-      const res = await request(app.getHttpServer())
+      const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
         .expect(503)
 
-      expect(res.body.message).toMatch(/credentials|access token/i)
+      expect(String(response.body.message)).toMatch(
+        /delegated Fabric MCP token|sign in with Microsoft/i,
+      )
+      expect(fetchMock).not.toHaveBeenCalled()
     })
 
     it('returns 502 when Fabric Power BI MCP responds with a non-OK HTTP status', async () => {
@@ -487,14 +575,20 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         text: async () => JSON.stringify({ error: 'Insufficient privileges' }),
       }))
 
-      const res = await request(app.getHttpServer())
+      const response = await request(app.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
-        .expect(
-          BadGatewayException.prototype instanceof HttpException ? 502 : 502,
-        )
+        .expect(502)
 
-      expect(res.body.status).toBe(403)
+      expect(response.body.status).toBe(403)
+      expect(response.body.wwwAuthenticate).toBe(
+        'Bearer error="insufficient_scope"',
+      )
+      // MSAL provided the token; the upstream server rejected it.
+      expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
+        actorId,
+        tenantId,
+      )
     })
   })
 })
