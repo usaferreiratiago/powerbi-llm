@@ -45,16 +45,19 @@ function makeEncryptedTestValue(plainText: string, seed: string): string {
   return `enc:v1:${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`
 }
 
-describe('Fabric Power BI MCP endpoints (e2e)', () => {
+describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
   let app: INestApplication
   let originalFetch: typeof global.fetch
   let fetchMock: FetchMock
   let auditRecordMock: AsyncMock
+  let organizationFindUniqueMock: AsyncMock
   let semanticModelCountMock: AsyncMock
   let fabricConfigFindUniqueMock: AsyncMock
   let fabricConfigUpsertMock: AsyncMock
+  let fabricConfigDeleteMock: AsyncMock
 
   const orgId = '01a22c59-0b0a-7139-9a14-3603e1deac61'
+  const otherOrgId = '01a22c59-0b0a-7139-9a14-3603e1deac99'
   const actorId = 'user-123e4567-e89b-12d3-a456-426614174000'
   const encryptionSeed = 'e2e-fabric-encryption-seed'
 
@@ -70,12 +73,16 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
     })
       .overrideProvider(PrismaService)
       .useValue({
+        organization: {
+          findUnique: organizationFindUniqueMock,
+        },
         semanticModel: {
           count: semanticModelCountMock,
         },
         fabricIntegrationConfig: {
           findUnique: fabricConfigFindUniqueMock,
           upsert: fabricConfigUpsertMock,
+          delete: fabricConfigDeleteMock,
         },
       })
       .overrideProvider(AuditService)
@@ -122,9 +129,20 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
     jest.clearAllMocks()
 
     auditRecordMock = jest.fn(async () => undefined)
+    organizationFindUniqueMock = jest.fn(
+      async ({ where }: { where: { id: string } }) =>
+        where.id === orgId || where.id === otherOrgId
+          ? { id: where.id }
+          : null,
+    )
     semanticModelCountMock = jest.fn(async () => 3)
     fabricConfigFindUniqueMock = jest.fn(async () => null)
     fabricConfigUpsertMock = jest.fn(async () => ({
+      id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
+      organizationId: orgId,
+      isActive: true,
+    }))
+    fabricConfigDeleteMock = jest.fn(async () => ({
       id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
       organizationId: orgId,
     }))
@@ -156,6 +174,10 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         .query({ probe: 'true' })
         .expect(200)
 
+      expect(organizationFindUniqueMock).toHaveBeenCalledWith({
+        where: { id: orgId },
+        select: { id: true },
+      })
       expect(semanticModelCountMock).toHaveBeenCalledWith({
         where: { organizationId: orgId },
       })
@@ -181,6 +203,12 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       })
     })
 
+    it('returns 404 when organization does not exist', async () => {
+      await request(app.getHttpServer())
+        .get('/api/v1/organizations/01a22c59-0b0a-7139-9a14-3603e1deac00/fabric/status')
+        .expect(404)
+    })
+
     it('rejects non-UUID organization IDs with 400', async () => {
       await request(app.getHttpServer())
         .get('/api/v1/organizations/not-a-uuid/fabric/status')
@@ -188,7 +216,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
     })
   })
 
-  describe('GET & PUT /api/v1/organizations/:orgId/fabric/config', () => {
+  describe('GET, PUT & DELETE /api/v1/organizations/:orgId/fabric/config', () => {
     it('returns default environment-backed Fabric configuration when no DB row exists', async () => {
       const response = await request(app.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/config`)
@@ -205,7 +233,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
       })
     })
 
-    it('upserts Entra ID and Power BI configuration and records an audit log', async () => {
+    it('upserts Entra ID and Power BI configuration scoped to the organization and records an audit log', async () => {
       fabricConfigFindUniqueMock
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce({
@@ -251,6 +279,7 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         .expect(200)
 
       expect(fabricConfigUpsertMock).toHaveBeenCalledTimes(1)
+      expect(response.body.organizationId).toBe(orgId)
       expect(response.body.configured).toBe(true)
       expect(response.body.source).toBe('database')
       expect(response.body.entraClientId).toBe('entra-client-id')
@@ -259,7 +288,30 @@ describe('Fabric Power BI MCP endpoints (e2e)', () => {
         expect.objectContaining({
           organizationId: orgId,
           actorId,
-          action: 'fabric.config.upsert',
+          action: 'fabric.config.create',
+          entity: 'fabric_integration_config',
+        }),
+      )
+    })
+
+    it('deletes saved Fabric configuration for the organization and records an audit log', async () => {
+      fabricConfigFindUniqueMock.mockResolvedValueOnce({
+        id: 'cfg-123e4567-e89b-12d3-a456-426614174000',
+        organizationId: orgId,
+      })
+
+      await request(app.getHttpServer())
+        .delete(`/api/v1/organizations/${orgId}/fabric/config`)
+        .expect(204)
+
+      expect(fabricConfigDeleteMock).toHaveBeenCalledWith({
+        where: { id: 'cfg-123e4567-e89b-12d3-a456-426614174000' },
+      })
+      expect(auditRecordMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId: orgId,
+          actorId,
+          action: 'fabric.config.delete',
           entity: 'fabric_integration_config',
         }),
       )
