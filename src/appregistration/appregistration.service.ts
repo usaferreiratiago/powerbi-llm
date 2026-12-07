@@ -12,6 +12,7 @@ import {
   createHash,
   randomBytes,
 } from 'node:crypto';
+import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CLOUD_APP_PROVIDERS,
@@ -128,6 +129,18 @@ export class AppRegistrationService {
       return null;
     }
     return raw as Record<string, unknown>;
+  }
+
+  private toPrismaJsonValue(
+    value: Record<string, unknown> | null | undefined,
+  ): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput | undefined {
+    if (value === undefined) {
+      return undefined;
+    }
+    if (value === null) {
+      return Prisma.JsonNull;
+    }
+    return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
   }
 
   private normalizeProvider(raw: string): CloudAppProvider {
@@ -418,6 +431,8 @@ export class AppRegistrationService {
         ? dto.metadata
         : this.parseMetadata(existing?.metadata);
 
+    const prismaMetadata = this.toPrismaJsonValue(metadata);
+
     const saved = await this.prisma.cloudAppRegistration.upsert({
       where: {
         organizationId_cloudProvider_displayName: {
@@ -447,7 +462,7 @@ export class AppRegistrationService {
         clientSecret: encryptedSecret,
         clientSecretHint: secretHint,
         scopes,
-        metadata: metadata ?? undefined,
+        ...(prismaMetadata !== undefined ? { metadata: prismaMetadata } : {}),
         isActive: dto.isActive ?? true,
       },
       update: {
@@ -510,7 +525,7 @@ export class AppRegistrationService {
         clientSecret: encryptedSecret,
         clientSecretHint: secretHint,
         scopes,
-        metadata: metadata ?? undefined,
+        ...(prismaMetadata !== undefined ? { metadata: prismaMetadata } : {}),
         isActive:
           dto.isActive !== undefined ? dto.isActive : (existing?.isActive ?? true),
       },
