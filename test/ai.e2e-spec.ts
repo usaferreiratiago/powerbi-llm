@@ -10,8 +10,7 @@ import {
 } from '@jest/globals'
 import request from 'supertest'
 import { TestContext, closeTestApp, createTestApp } from './utils/app'
-import { bearer, registerUser } from './utils/auth'
-import { cleanDb } from './utils/db'
+import { RegisteredUser, bearer, registerUser } from './utils/auth'
 
 type ProviderOption = {
   id: string
@@ -51,26 +50,26 @@ type AiGenerateResponse = {
   output: string
 }
 
-function registerWithIp(
-  app: TestContext['app'],
-  ip: string,
-  overrides?: { email?: string; password?: string; name?: string },
-) {
-  return registerUser(app, {
-    ...overrides,
-    headers: { 'x-forwarded-for': ip },
-  } as Parameters<typeof registerUser>[1])
-}
-
 describe('Multi-tenant AI provider configuration and generation endpoints (e2e)', () => {
   let ctx: TestContext
+  let alice: RegisteredUser
+  let bob: RegisteredUser
 
   beforeAll(async () => {
     ctx = await createTestApp()
+    await ctx.prisma.auditLog.deleteMany()
+    await ctx.prisma.aiProviderConfig.deleteMany()
+    await ctx.prisma.membership.deleteMany()
+    await ctx.prisma.organization.deleteMany()
+    await ctx.prisma.user.deleteMany()
+
+    alice = await registerUser(ctx.app, { email: 'alice@ai.test' })
+    bob = await registerUser(ctx.app, { email: 'bob@ai.test' })
   })
 
   beforeEach(async () => {
-    await cleanDb(ctx.prisma)
+    await ctx.prisma.auditLog.deleteMany()
+    await ctx.prisma.aiProviderConfig.deleteMany()
   })
 
   afterEach(() => {
@@ -82,11 +81,9 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('GET /ai/providers returns Claude, Gemini, OpenAI, and DeepSeek with available models', async () => {
-    const user = await registerWithIp(ctx.app, '10.0.1.1')
-
     const res = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${user.organizationId}/ai/providers`)
-      .set(bearer(user.accessToken))
+      .get(`/api/v1/organizations/${alice.organizationId}/ai/providers`)
+      .set(bearer(alice.accessToken))
       .expect(200)
 
     const catalog = res.body as ProviderCatalogItem[]
@@ -105,12 +102,11 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('PUT /ai/config saves and updates provider, model, and encrypted API key without exposing raw secret', async () => {
-    const user = await registerWithIp(ctx.app, '10.0.1.2')
     const rawKey = 'sk-test-secret-key-9876'
 
     const savedRes = await request(ctx.app.getHttpServer())
-      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
-      .set(bearer(user.accessToken))
+      .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
+      .set(bearer(alice.accessToken))
       .send({
         provider: 'CLAUDE',
         model: 'claude-sonnet-4-5',
@@ -124,7 +120,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
 
     const saved = savedRes.body as AiConfigResponse
     expect(saved.id).toBeTruthy()
-    expect(saved.organizationId).toBe(user.organizationId)
+    expect(saved.organizationId).toBe(alice.organizationId)
     expect(saved.provider).toBe('CLAUDE')
     expect(saved.model).toBe('claude-sonnet-4-5')
     expect(saved.hasApiKey).toBe(true)
@@ -135,14 +131,14 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
     const dbRow = await ctx.prisma.aiProviderConfig.findUnique({
       where: { id: saved.id! },
     })
-    expect(dbRow?.organizationId).toBe(user.organizationId)
+    expect(dbRow?.organizationId).toBe(alice.organizationId)
     expect(dbRow?.encryptedKey).toBeTruthy()
     expect(dbRow?.encryptedKey).not.toContain(rawKey)
 
     // Updating model while omitting apiKey preserves the existing encrypted key
     const updatedRes = await request(ctx.app.getHttpServer())
-      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
-      .set(bearer(user.accessToken))
+      .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
+      .set(bearer(alice.accessToken))
       .send({
         provider: 'CLAUDE',
         model: 'claude-opus-4-5',
@@ -151,14 +147,14 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
       .expect(200)
 
     const updated = updatedRes.body as AiConfigResponse
-    expect(updated.organizationId).toBe(user.organizationId)
+    expect(updated.organizationId).toBe(alice.organizationId)
     expect(updated.model).toBe('claude-opus-4-5')
     expect(updated.hasSavedApiKey).toBe(true)
     expect(updated.maskedApiKey).toBe('••••9876')
 
     const auditLogs = await ctx.prisma.auditLog.findMany({
       where: {
-        organizationId: user.organizationId,
+        organizationId: alice.organizationId,
         entity: 'ai_provider_config',
       },
       orderBy: { createdAt: 'asc' },
@@ -169,11 +165,9 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('POST /ai/generate uses the configured provider API key and returns generated text scoped to the organization', async () => {
-    const user = await registerWithIp(ctx.app, '10.0.1.3')
-
     await request(ctx.app.getHttpServer())
-      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
-      .set(bearer(user.accessToken))
+      .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
+      .set(bearer(alice.accessToken))
       .send({
         provider: 'OPENAI',
         model: 'gpt-4.1',
@@ -197,8 +191,8 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
       )
 
     const genRes = await request(ctx.app.getHttpServer())
-      .post(`/api/v1/organizations/${user.organizationId}/ai/generate`)
-      .set(bearer(user.accessToken))
+      .post(`/api/v1/organizations/${alice.organizationId}/ai/generate`)
+      .set(bearer(alice.accessToken))
       .send({
         prompt: 'Give one Power BI modeling tip.',
       })
@@ -218,7 +212,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
 
     const generated = genRes.body as AiGenerateResponse
     expect(generated).toMatchObject({
-      organizationId: user.organizationId,
+      organizationId: alice.organizationId,
       provider: 'OPENAI',
       model: 'gpt-4.1',
       output: 'Use star schema relationships.',
@@ -226,11 +220,9 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('DELETE /ai/configs/:provider removes a saved provider configuration for the organization', async () => {
-    const user = await registerWithIp(ctx.app, '10.0.1.4')
-
     await request(ctx.app.getHttpServer())
-      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
-      .set(bearer(user.accessToken))
+      .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
+      .set(bearer(alice.accessToken))
       .send({
         provider: 'GEMINI',
         model: 'gemini-2.5-flash',
@@ -240,13 +232,13 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
       .expect(200)
 
     await request(ctx.app.getHttpServer())
-      .delete(`/api/v1/organizations/${user.organizationId}/ai/configs/GEMINI`)
-      .set(bearer(user.accessToken))
+      .delete(`/api/v1/organizations/${alice.organizationId}/ai/configs/GEMINI`)
+      .set(bearer(alice.accessToken))
       .expect(204)
 
     const configsRes = await request(ctx.app.getHttpServer())
-      .get(`/api/v1/organizations/${user.organizationId}/ai/configs`)
-      .set(bearer(user.accessToken))
+      .get(`/api/v1/organizations/${alice.organizationId}/ai/configs`)
+      .set(bearer(alice.accessToken))
       .expect(200)
 
     const configs = configsRes.body as AiConfigResponse[]
@@ -257,13 +249,6 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('isolates AI configurations across organizations and rejects invalid payloads', async () => {
-    const alice = await registerWithIp(ctx.app, '10.0.1.5', {
-      email: 'alice@ai.test',
-    })
-    const bob = await registerWithIp(ctx.app, '10.0.1.6', {
-      email: 'bob@ai.test',
-    })
-
     await request(ctx.app.getHttpServer())
       .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
       .set(bearer(alice.accessToken))
