@@ -1,32 +1,30 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
-import { LoggerModule } from 'nestjs-pino';
-import { randomUUID } from 'node:crypto';
-import { validateEnv } from './config/env';
-import { PrismaModule } from './prisma/prisma.module';
-import { AuditModule } from './audit/audit.module';
-import { AuthModule } from './auth/auth.module';
-import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
-import { OrganizationsModule } from './organizations/organizations.module';
-import { SemanticModelsModule } from './semantic-models/semantic-models.module';
-import { MeasuresModule } from './measures/measures.module';
-import { GlossaryModule } from './glossary/glossary.module';
-import { HealthModule } from './health/health.module';
-import { FabricModule } from './fabric/fabric.module';
-import { MembersModule } from './members/members.module';
-import { CompanyModule } from "./company/company.module";
-import { AiModule } from "./ai/ai.module";
-import { TmdlModule } from "./tmdl/tmdl.module";
-import { DashboardModule } from './dashbaord/dashboard.module';
-import { ChatModule } from './chat/chat.module';
-import { MicrosoftAuthModule } from './auth/microsoft/microsoft-auth.module';
-import { OktaModule } from './okta/okta.module';
-import { VpnModule } from './vpn/vpn.module';
-import { AppRegistrationModule } from './appregistration/appregistration.module';
-
-
+import { Module } from '@nestjs/common'
+import { ConfigModule } from '@nestjs/config'
+import { APP_GUARD } from '@nestjs/core'
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler'
+import { LoggerModule } from 'nestjs-pino'
+import { randomUUID } from 'node:crypto'
+import { validateEnv } from './config/env'
+import { PrismaModule } from './prisma/prisma.module'
+import { AuditModule } from './audit/audit.module'
+import { AuthModule } from './auth/auth.module'
+import { JwtAuthGuard } from './common/guards/jwt-auth.guard'
+import { OrganizationsModule } from './organizations/organizations.module'
+import { SemanticModelsModule } from './semantic-models/semantic-models.module'
+import { MeasuresModule } from './measures/measures.module'
+import { GlossaryModule } from './glossary/glossary.module'
+import { HealthModule } from './health/health.module'
+import { FabricModule } from './fabric/fabric.module'
+import { MembersModule } from './members/members.module'
+import { CompanyModule } from './company/company.module'
+import { AiModule } from './ai/ai.module'
+import { TmdlModule } from './tmdl/tmdl.module'
+import { DashboardModule } from './dashbaord/dashboard.module'
+import { ChatModule } from './chat/chat.module'
+import { MicrosoftAuthModule } from './auth/microsoft/microsoft-auth.module'
+import { OktaModule } from './okta/okta.module'
+import { VpnModule } from './vpn/vpn.module'
+import { AppRegistrationModule } from './appregistration/appregistration.module'
 
 @Module({
   imports: [
@@ -34,11 +32,26 @@ import { AppRegistrationModule } from './appregistration/appregistration.module'
     LoggerModule.forRoot({
       pinoHttp: {
         level: process.env.LOG_LEVEL ?? 'info',
-        genReqId: (req) => (req.headers['x-request-id'] as string) ?? randomUUID(),
+        genReqId: (req) => {
+          // Express headers may be string | string[] | undefined. pino-http
+          // expects a string, so normalise defensively.
+          const header = req.headers['x-request-id']
+          if (typeof header === 'string' && header.length > 0) {
+            return header
+          }
+          if (Array.isArray(header) && header.length > 0) {
+            return header[0]
+          }
+          return randomUUID()
+        },
         redact: ['req.headers.authorization', 'req.headers.cookie'],
-        autoLogging: { ignore: (req) => (req.url ?? '').startsWith('/health') },
+        autoLogging: {
+          ignore: (req) => (req.url ?? '').startsWith('/health'),
+        },
         transport:
-          process.env.NODE_ENV === 'production' ? undefined : { target: 'pino-pretty' },
+          process.env.NODE_ENV === 'production'
+            ? undefined
+            : { target: 'pino-pretty' },
       },
     }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
