@@ -183,25 +183,35 @@ export class FabricService {
 
     const parts = storedValue.slice(ENCRYPTED_PREFIX.length).split(':')
     if (parts.length !== 3) {
-      throw new InternalServerErrorException(
-        'Invalid encrypted Fabric credential payload format.',
+      this.logger.warn(
+        'Malformed encrypted Fabric credential payload; returning null so configuration can be re-saved.',
       )
+      return null
     }
 
-    const [ivB64, authTagB64, cipherB64] = parts
-    const iv = Buffer.from(ivB64, 'base64')
-    const authTag = Buffer.from(authTagB64, 'base64')
-    const cipherText = Buffer.from(cipherB64, 'base64')
+    try {
+      const [ivB64, authTagB64, cipherB64] = parts
+      const iv = Buffer.from(ivB64, 'base64')
+      const authTag = Buffer.from(authTagB64, 'base64')
+      const cipherText = Buffer.from(cipherB64, 'base64')
 
-    const decipher = createDecipheriv(CIPHER_ALGORITHM, this.encryptionKey, iv)
-    decipher.setAuthTag(authTag)
+      const decipher = createDecipheriv(CIPHER_ALGORITHM, this.encryptionKey, iv)
+      decipher.setAuthTag(authTag)
 
-    const decrypted = Buffer.concat([
-      decipher.update(cipherText),
-      decipher.final(),
-    ])
+      const decrypted = Buffer.concat([
+        decipher.update(cipherText),
+        decipher.final(),
+      ])
 
-    return decrypted.toString('utf8')
+      return decrypted.toString('utf8')
+    } catch (error) {
+      this.logger.warn(
+        `Failed to decrypt Fabric credential value (likely encrypted with a different key or tampered): ${
+          error instanceof Error ? error.message : 'Unknown decryption error'
+        }. Re-save Fabric configuration to re-encrypt with the active key.`,
+      )
+      return null
+    }
   }
 
   private buildSecretHint(secret: string | null | undefined): string | null {
@@ -258,6 +268,8 @@ export class FabricService {
     const pbiClientId = this.decryptValue(record.pbiClientId)
     const pbiWorkspaceId = this.decryptValue(record.pbiWorkspaceId)
     const pbiDatasetId = this.decryptValue(record.pbiDatasetId)
+    const decryptedEntraSecret = this.decryptValue(record.entraClientSecret)
+    const decryptedPbiSecret = this.decryptValue(record.pbiClientSecret)
 
     return {
       id: record.id,
@@ -267,16 +279,20 @@ export class FabricService {
       entraClientId,
       entraTenantId,
       entraRedirectUri: record.entraRedirectUri,
-      hasEntraClientSecret: Boolean(record.entraClientSecret),
+      hasEntraClientSecret: Boolean(decryptedEntraSecret),
       entraClientSecretHint:
-        record.entraClientSecretHint ??
-        this.buildSecretHint(this.decryptValue(record.entraClientSecret)),
+        decryptedEntraSecret
+          ? (record.entraClientSecretHint ??
+            this.buildSecretHint(decryptedEntraSecret))
+          : null,
       pbiTenantId,
       pbiClientId,
-      hasPbiClientSecret: Boolean(record.pbiClientSecret),
+      hasPbiClientSecret: Boolean(decryptedPbiSecret),
       pbiClientSecretHint:
-        record.pbiClientSecretHint ??
-        this.buildSecretHint(this.decryptValue(record.pbiClientSecret)),
+        decryptedPbiSecret
+          ? (record.pbiClientSecretHint ??
+            this.buildSecretHint(decryptedPbiSecret))
+          : null,
       pbiWorkspaceId,
       pbiDatasetId,
       mcpEndpoint: this.normalizeEndpointUrl(record.mcpEndpoint),
@@ -784,7 +800,7 @@ export class FabricService {
         )
         const message =
           response.status === 401 && isHostedPowerBiMcp
-            ? 'Microsoft Fabric rejected the access token. The hosted Power BI MCP endpoint requires a valid delegated Microsoft Entra user token with the required delegated Power BI permissions. A client-credentials token is not sufficient.'
+            ? 'Microsoft Fabric rejected the access token (401 Unauthorized). Ensure you are passing a valid delegated Microsoft Entra ID user token for Power BI / Fabric (not an expired, malformed, or client-credentials token).'
             : `Fabric Power BI MCP request failed with status ${response.status}.`
 
         throw new BadGatewayException({
