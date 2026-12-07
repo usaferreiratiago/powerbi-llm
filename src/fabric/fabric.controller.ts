@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Param,
@@ -37,7 +38,7 @@ export class FabricController {
   @Roles(Role.VIEWER)
   @ApiOperation({
     summary:
-      'Get stored Microsoft Entra ID and Power BI credentials configuration',
+      'Get stored Microsoft Entra ID and Power BI credentials configuration for the organization',
   })
   getConfig(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return this.fabricService.getConfig(orgId)
@@ -47,7 +48,7 @@ export class FabricController {
   @Roles(Role.ADMIN)
   @ApiOperation({
     summary:
-      'Save or update Microsoft Entra ID and Power BI credentials in Prisma for live mode',
+      'Save or update Microsoft Entra ID and Power BI credentials in Prisma for the organization',
   })
   upsertConfig(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -55,6 +56,20 @@ export class FabricController {
     @Body() dto: UpsertFabricConfigDto,
   ) {
     return this.fabricService.upsertConfig(orgId, user.sub, dto)
+  }
+
+  @Delete('config')
+  @HttpCode(204)
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Delete stored Microsoft Entra ID and Power BI credentials for the organization',
+  })
+  deleteConfig(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.fabricService.deleteConfig(orgId, user.sub)
   }
 
   @Get('status')

@@ -4,6 +4,7 @@ import {
   Injectable,
   InternalServerErrorException,
   Logger,
+  NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
@@ -47,6 +48,7 @@ export interface JsonRpcResponse<T = unknown> {
 }
 
 type ResolvedFabricSettings = {
+  organizationId: string
   mcpEndpoint: string
   queryTool: string
   schemaTool: string
@@ -131,6 +133,17 @@ export class FabricService {
     this.encryptionKey = createHash('sha256').update(secretSeed).digest()
   }
 
+  private async ensureOrganization(orgId: string): Promise<void> {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: orgId },
+      select: { id: true },
+    })
+
+    if (!org) {
+      throw new NotFoundException(`Organization ${orgId} not found.`)
+    }
+  }
+
   private normalizeEndpointUrl(endpoint: string | null | undefined): string {
     const trimmed = endpoint?.trim().replace(/\/+$/, '')
     return trimmed || this.defaultMcpEndpoint
@@ -204,6 +217,8 @@ export class FabricService {
   }
 
   async getConfig(orgId: string) {
+    await this.ensureOrganization(orgId)
+
     const record = await this.prisma.fabricIntegrationConfig.findUnique({
       where: { organizationId: orgId },
     })
@@ -274,6 +289,8 @@ export class FabricService {
   }
 
   async upsertConfig(orgId: string, actorId: string, dto: UpsertFabricConfigDto) {
+    await this.ensureOrganization(orgId)
+
     const existing = await this.prisma.fabricIntegrationConfig.findUnique({
       where: { organizationId: orgId },
     })
@@ -376,7 +393,7 @@ export class FabricService {
     await this.audit.record({
       organizationId: orgId,
       actorId,
-      action: 'fabric.config.upsert',
+      action: existing ? 'fabric.config.update' : 'fabric.config.create',
       entity: 'fabric_integration_config',
       entityId: saved.id,
       metadata: {
@@ -395,7 +412,40 @@ export class FabricService {
     return this.getConfig(orgId)
   }
 
+  async deleteConfig(orgId: string, actorId: string): Promise<void> {
+    await this.ensureOrganization(orgId)
+
+    const existing = await this.prisma.fabricIntegrationConfig.findUnique({
+      where: { organizationId: orgId },
+    })
+
+    if (!existing) {
+      throw new NotFoundException(
+        `No saved Microsoft Fabric configuration found for organization ${orgId}.`,
+      )
+    }
+
+    await this.prisma.fabricIntegrationConfig.delete({
+      where: { id: existing.id },
+    })
+
+    this.tokenCache.delete(orgId)
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'fabric.config.delete',
+      entity: 'fabric_integration_config',
+      entityId: existing.id,
+      metadata: {
+        organizationId: orgId,
+      },
+    })
+  }
+
   private async resolveSettings(orgId: string): Promise<ResolvedFabricSettings> {
+    await this.ensureOrganization(orgId)
+
     const dbConfig = await this.prisma.fabricIntegrationConfig.findUnique({
       where: { organizationId: orgId },
     })
@@ -403,11 +453,12 @@ export class FabricService {
     if (dbConfig) {
       if (!dbConfig.isActive) {
         throw new ServiceUnavailableException(
-          'Microsoft Fabric integration is disabled for this organization.',
+          `Microsoft Fabric integration is disabled for organization ${orgId}.`,
         )
       }
 
       return {
+        organizationId: orgId,
         mcpEndpoint: this.normalizeEndpointUrl(
           dbConfig.mcpEndpoint ||
             this.config.get<string>('FABRIC_POWERBI_MCP_URL') ||
@@ -458,6 +509,7 @@ export class FabricService {
     }
 
     return {
+      organizationId: orgId,
       mcpEndpoint: this.defaultMcpEndpoint,
       queryTool: this.defaultQueryTool,
       schemaTool: this.defaultSchemaTool,
@@ -517,9 +569,8 @@ export class FabricService {
       settings.mcpEndpoint,
     )
 
-    // The hosted Power BI Consumption MCP endpoint uses delegated Power BI
-    // permissions on behalf of a signed-in user. A client-credentials token
-    // represents the application itself and is not a substitute for that flow.
+    // The hosted Power BI Consumption MCP endpoint requires a delegated Power BI
+    // user access token; a client-credentials token is not supported there.
     if (isHostedPowerBiMcp) {
       if (staticToken) {
         return staticToken
@@ -610,7 +661,7 @@ export class FabricService {
     }
 
     throw new ServiceUnavailableException(
-      'Microsoft Fabric credentials or an access token are not configured. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.',
+      `Microsoft Fabric credentials or an access token are not configured for organization ${orgId}. Provide accessToken / PBI_ACCESS_TOKEN or save PBI/Entra credentials.`,
     )
   }
 
@@ -832,6 +883,8 @@ export class FabricService {
   }
 
   async getConnectionStatus(orgId: string, probe = true) {
+    await this.ensureOrganization(orgId)
+
     const [semanticModelCount, settings] = await Promise.all([
       this.prisma.semanticModel.count({
         where: { organizationId: orgId },

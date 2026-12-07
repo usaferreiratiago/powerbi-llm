@@ -19,7 +19,8 @@ export class UpsertFabricConfigDto {
   entraClientId?: string
 
   @ApiPropertyOptional({
-    description: 'Microsoft Entra ID Client Secret (ENTRA_CLIENT_SECRET).',
+    description:
+      'Microsoft Entra ID Client Secret (ENTRA_CLIENT_SECRET). Omit or leave blank to preserve existing saved secret.',
   })
   @IsOptional()
   @IsString()
@@ -56,7 +57,8 @@ export class UpsertFabricConfigDto {
   pbiClientId?: string
 
   @ApiPropertyOptional({
-    description: 'Power BI Client Secret (PBI_CLIENT_SECRET).',
+    description:
+      'Power BI Client Secret (PBI_CLIENT_SECRET). Omit or leave blank to preserve existing saved secret.',
   })
   @IsOptional()
   @IsString()
@@ -88,7 +90,7 @@ export class UpsertFabricConfigDto {
   mcpEndpoint?: string
 
   @ApiPropertyOptional({
-    description: 'Whether this live configuration is enabled.',
+    description: 'Whether this live configuration is enabled for the organization.',
     default: true,
   })
   @IsOptional()
