@@ -11,7 +11,9 @@ import {
   Post,
   Query,
   Req,
+  UseGuards,
 } from '@nestjs/common'
+import { OrgAccessGuard } from '../common/guards/org-access.guard'
 import {
   ChatService,
   ChatSessionDetail,
@@ -32,6 +34,7 @@ type RequestWithUser = {
   }
 }
 
+@UseGuards(OrgAccessGuard)
 @Controller('organizations/:orgId/chat')
 export class ChatController {
   constructor(private readonly chatService: ChatService) {}
