@@ -25,8 +25,10 @@ import {
 export const DEFAULT_FABRIC_POWERBI_MCP_URL =
   'https://api.fabric.microsoft.com/v1/mcp/powerbi'
 
-export const DEFAULT_PBI_MCP_SCOPE =
-  'https://analysis.windows.net/powerbi/api/.default'
+// The hosted Fabric MCP endpoint expects a token for the Fabric API, not the Power BI REST API.
+// See: https://learn.microsoft.com/en-us/fabric/data-engineering/mcp-server (scope: https://api.fabric.microsoft.com/.default)
+export const DEFAULT_FABRIC_MCP_SCOPE =
+  'https://api.fabric.microsoft.com/.default'
 
 export const DEFAULT_PBI_MCP_QUERY_TOOL = 'ExecuteQuery'
 export const DEFAULT_PBI_MCP_SCHEMA_TOOL = 'GetSemanticModelSchema'
@@ -102,10 +104,13 @@ export class FabricService {
       this.config.get<string>('PBI_MCP_SCHEMA_TOOL')?.trim() ||
       DEFAULT_PBI_MCP_SCHEMA_TOOL
 
+    // Use the Fabric API scope as the default for the hosted MCP endpoint.
+    // Overrides via env are still respected for custom endpoints.
     this.defaultOauthScope =
+      this.config.get<string>('FABRIC_MCP_SCOPE')?.trim() ||
       this.config.get<string>('PBI_MCP_SCOPE')?.trim() ||
       this.config.get<string>('FABRIC_OAUTH_SCOPE')?.trim() ||
-      DEFAULT_PBI_MCP_SCOPE
+      DEFAULT_FABRIC_MCP_SCOPE
 
     const timeoutRaw = Number(
       this.config.get<string>('FABRIC_MCP_TIMEOUT_MS') ??
@@ -589,11 +594,15 @@ export class FabricService {
     // user access token; a client-credentials token is not supported there.
     if (isHostedPowerBiMcp) {
       if (staticToken) {
+        // NOTE: this static token must be a delegated user token obtained with
+        // the Fabric API scope (https://api.fabric.microsoft.com/.default).
         return staticToken
       }
 
       throw new ServiceUnavailableException(
-        'The hosted Power BI MCP endpoint requires a delegated Microsoft Entra user access token. Pass it through accessToken or configure PBI_ACCESS_TOKEN with a valid delegated token. Client-credentials tokens are not supported by this endpoint.',
+        `The hosted Fabric Power BI MCP endpoint requires a delegated Microsoft Entra user access token scoped to ${DEFAULT_FABRIC_MCP_SCOPE}. ` +
+          `Pass it through the accessToken field or configure PBI_ACCESS_TOKEN with a valid delegated token. ` +
+          `Client-credentials tokens are not supported by this endpoint.`,
       )
     }
 
@@ -800,7 +809,10 @@ export class FabricService {
         )
         const message =
           response.status === 401 && isHostedPowerBiMcp
-            ? 'Microsoft Fabric rejected the access token (401 Unauthorized). Ensure you are passing a valid delegated Microsoft Entra ID user token for Power BI / Fabric (not an expired, malformed, or client-credentials token).'
+            ? `Microsoft Fabric rejected the access token (401 Unauthorized). ` +
+              `Ensure you are passing a valid delegated Microsoft Entra ID user token ` +
+              `scoped to ${DEFAULT_FABRIC_MCP_SCOPE} (not an expired, malformed, ` +
+              `or client-credentials token).`
             : `Fabric Power BI MCP request failed with status ${response.status}.`
 
         throw new BadGatewayException({
