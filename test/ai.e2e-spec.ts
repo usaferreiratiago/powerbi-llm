@@ -23,6 +23,7 @@ type ProviderCatalogItem = {
   provider: 'CLAUDE' | 'GEMINI' | 'OPENAI' | 'DEEPSEEK'
   name: string
   defaultModel: string
+  defaultBaseUrl: string
   models: ProviderOption[]
 }
 
@@ -36,13 +37,21 @@ type AiConfigResponse = {
   hasApiKey: boolean
   hasSavedApiKey: boolean
   maskedApiKey: string | null
+  usingEnvFallback: boolean
   systemPrompt: string | null
   temperature: number
   maxTokens: number
   isActive: boolean
 }
 
-describe('AI provider configuration and generation endpoints (e2e)', () => {
+type AiGenerateResponse = {
+  organizationId: string
+  provider: 'CLAUDE' | 'GEMINI' | 'OPENAI' | 'DEEPSEEK'
+  model: string
+  output: string
+}
+
+describe('Multi-tenant AI provider configuration and generation endpoints (e2e)', () => {
   let ctx: TestContext
 
   beforeAll(async () => {
@@ -78,6 +87,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
 
     for (const item of catalog) {
       expect(item.defaultModel).toBeTruthy()
+      expect(item.defaultBaseUrl).toBeTruthy()
       expect(Array.isArray(item.models)).toBe(true)
       expect(item.models.length).toBeGreaterThan(0)
     }
@@ -103,6 +113,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
 
     const saved = savedRes.body as AiConfigResponse
     expect(saved.id).toBeTruthy()
+    expect(saved.organizationId).toBe(user.organizationId)
     expect(saved.provider).toBe('CLAUDE')
     expect(saved.model).toBe('claude-sonnet-4-5')
     expect(saved.hasApiKey).toBe(true)
@@ -113,6 +124,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
     const dbRow = await ctx.prisma.aiProviderConfig.findUnique({
       where: { id: saved.id! },
     })
+    expect(dbRow?.organizationId).toBe(user.organizationId)
     expect(dbRow?.encryptedKey).toBeTruthy()
     expect(dbRow?.encryptedKey).not.toContain(rawKey)
 
@@ -128,6 +140,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
       .expect(200)
 
     const updated = updatedRes.body as AiConfigResponse
+    expect(updated.organizationId).toBe(user.organizationId)
     expect(updated.model).toBe('claude-opus-4-5')
     expect(updated.hasSavedApiKey).toBe(true)
     expect(updated.maskedApiKey).toBe('••••9876')
@@ -144,7 +157,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
     expect(auditLogs[auditLogs.length - 1].action).toBe('ai.config.update')
   })
 
-  it('POST /ai/generate uses the configured provider API key and returns generated text', async () => {
+  it('POST /ai/generate uses the configured provider API key and returns generated text scoped to the organization', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
@@ -192,11 +205,44 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
         : (init?.headers as Record<string, string> | undefined)?.authorization
     expect(authHeader).toBe('Bearer sk-openai-test-key-1234')
 
-    expect(genRes.body).toMatchObject({
+    const generated = genRes.body as AiGenerateResponse
+    expect(generated).toMatchObject({
+      organizationId: user.organizationId,
       provider: 'OPENAI',
       model: 'gpt-4.1',
       output: 'Use star schema relationships.',
     })
+  })
+
+  it('DELETE /ai/configs/:provider removes a saved provider configuration for the organization', async () => {
+    const user = await registerUser(ctx.app)
+
+    await request(ctx.app.getHttpServer())
+      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
+      .set(bearer(user.accessToken))
+      .send({
+        provider: 'GEMINI',
+        model: 'gemini-2.5-flash',
+        apiKey: 'AIza-gemini-test-key-5555',
+        isActive: true,
+      })
+      .expect(200)
+
+    await request(ctx.app.getHttpServer())
+      .delete(`/api/v1/organizations/${user.organizationId}/ai/configs/GEMINI`)
+      .set(bearer(user.accessToken))
+      .expect(204)
+
+    const configsRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/ai/configs`)
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    const configs = configsRes.body as AiConfigResponse[]
+    const geminiConfig = configs.find((c) => c.provider === 'GEMINI')
+    expect(geminiConfig?.id).toBeNull()
+    expect(geminiConfig?.hasSavedApiKey).toBe(false)
+    expect(geminiConfig?.maskedApiKey).toBeNull()
   })
 
   it('isolates AI configurations across organizations and rejects invalid payloads', async () => {
@@ -220,6 +266,7 @@ describe('AI provider configuration and generation endpoints (e2e)', () => {
 
     const bobConfigs = bobConfigsRes.body as AiConfigResponse[]
     const bobDeepSeek = bobConfigs.find((c) => c.provider === 'DEEPSEEK')
+    expect(bobDeepSeek?.organizationId).toBe(bob.organizationId)
     expect(bobDeepSeek?.hasSavedApiKey).toBe(false)
     expect(bobDeepSeek?.maskedApiKey).toBeNull()
 
