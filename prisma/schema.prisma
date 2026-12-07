@@ -62,6 +62,7 @@ model Organization {
   glossaryTerms    GlossaryTerm[]
   auditLogs        AuditLog[]
   chatSessions     ChatSession[]
+  chatMessages     ChatMessage[]
 
   @@map("organizations")
 }
@@ -459,7 +460,8 @@ model ChatMessage {
   metadata       Json?
   createdAt      DateTime @default(now())
 
-  session ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  session      ChatSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([sessionId, createdAt])
   @@index([organizationId, createdAt])

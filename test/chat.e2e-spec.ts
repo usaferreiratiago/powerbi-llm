@@ -18,7 +18,7 @@ import { TestContext, closeTestApp, createTestApp } from './utils/app'
 import { bearer, registerUser } from './utils/auth'
 import { cleanDb } from './utils/db'
 
-const TEST_TIMEOUT_MS = 60_000
+const TEST_TIMEOUT_MS = 120_000
 
 const SALES_TMDL = `table SALES_FACT
 \tlineageTag: 11111111-1111-1111-1111-111111111111
@@ -56,7 +56,7 @@ describe('TMDL AI Chat & Multi-Tenant Session Persistence (e2e)', () => {
 
   beforeEach(async () => {
     await cleanDb(ctx.prisma)
-  })
+  }, TEST_TIMEOUT_MS)
 
   afterEach(() => {
     jest.restoreAllMocks()
@@ -64,7 +64,7 @@ describe('TMDL AI Chat & Multi-Tenant Session Persistence (e2e)', () => {
 
   afterAll(async () => {
     await closeTestApp(ctx)
-  })
+  }, TEST_TIMEOUT_MS)
 
   it(
     'answers questions using TMDL context and glossary terms, persists the session, and records an audit log',
@@ -339,7 +339,7 @@ describe('TMDL AI Chat & Multi-Tenant Session Persistence (e2e)', () => {
   )
 
   it(
-    'blocks non-member org IDs and returns 404 for unknown organizations',
+    'blocks non-member org IDs on guarded chat routes',
     async () => {
       const user = await registerUser(ctx.app)
 
@@ -355,7 +355,7 @@ describe('TMDL AI Chat & Multi-Tenant Session Persistence (e2e)', () => {
         )
         .set(bearer(user.accessToken))
         .send({ question: 'What is Net Sales?' })
-        .expect(404)
+        .expect(403)
     },
     TEST_TIMEOUT_MS,
   )

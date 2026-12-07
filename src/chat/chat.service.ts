@@ -723,23 +723,6 @@ export class ChatService {
             content: m.content,
           }))
       }
-    } else if (shouldPersist) {
-      const [userId, semanticModelId] = await Promise.all([
-        this.resolveValidUserId(actorId),
-        this.resolveValidSemanticModelId(orgId, dto.semanticModelId),
-      ])
-
-      const createdSession = await this.prisma.chatSession.create({
-        data: {
-          organizationId: orgId,
-          userId,
-          semanticModelId,
-          title: this.deriveSessionTitle(dto.question, dto.sessionTitle),
-        },
-        select: { id: true },
-      })
-
-      activeSessionId = createdSession.id
     }
 
     const whereClause: {
@@ -862,41 +845,91 @@ export class ChatService {
     let userMessageId: string | null = null
     let assistantMessageId: string | null = null
 
-    if (shouldPersist && activeSessionId) {
+    if (shouldPersist) {
       const prismaSources = JSON.parse(
         JSON.stringify(sources),
       ) as Prisma.InputJsonValue
 
-      const [savedUserMsg, savedAssistantMsg] = await this.prisma.$transaction([
-        this.prisma.chatMessage.create({
-          data: {
-            sessionId: activeSessionId,
-            organizationId: orgId,
-            role: 'USER',
-            content: dto.question,
-          },
-          select: { id: true },
-        }),
-        this.prisma.chatMessage.create({
-          data: {
-            sessionId: activeSessionId,
-            organizationId: orgId,
-            role: 'ASSISTANT',
-            content: answer,
-            providerUsed,
-            modelUsed,
-            sources: prismaSources,
-          },
-          select: { id: true },
-        }),
-        this.prisma.chatSession.update({
-          where: { id: activeSessionId },
-          data: { updatedAt: new Date() },
-        }),
-      ])
+      if (activeSessionId) {
+        const [savedUserMsg, savedAssistantMsg] =
+          await this.prisma.$transaction([
+            this.prisma.chatMessage.create({
+              data: {
+                sessionId: activeSessionId,
+                organizationId: orgId,
+                role: 'USER',
+                content: dto.question,
+              },
+              select: { id: true },
+            }),
+            this.prisma.chatMessage.create({
+              data: {
+                sessionId: activeSessionId,
+                organizationId: orgId,
+                role: 'ASSISTANT',
+                content: answer,
+                providerUsed,
+                modelUsed,
+                sources: prismaSources,
+              },
+              select: { id: true },
+            }),
+            this.prisma.chatSession.update({
+              where: { id: activeSessionId },
+              data: { updatedAt: new Date() },
+            }),
+          ])
 
-      userMessageId = savedUserMsg.id
-      assistantMessageId = savedAssistantMsg.id
+        userMessageId = savedUserMsg.id
+        assistantMessageId = savedAssistantMsg.id
+      } else {
+        const [userId, semanticModelId] = await Promise.all([
+          this.resolveValidUserId(actorId),
+          this.resolveValidSemanticModelId(orgId, dto.semanticModelId),
+        ])
+
+        const created = await this.prisma.chatSession.create({
+          data: {
+            organizationId: orgId,
+            userId,
+            semanticModelId,
+            title: this.deriveSessionTitle(dto.question, dto.sessionTitle),
+            messages: {
+              create: [
+                {
+                  organizationId: orgId,
+                  role: 'USER',
+                  content: dto.question,
+                },
+                {
+                  organizationId: orgId,
+                  role: 'ASSISTANT',
+                  content: answer,
+                  providerUsed,
+                  modelUsed,
+                  sources: prismaSources,
+                },
+              ],
+            },
+          },
+          include: {
+            messages: {
+              orderBy: { createdAt: 'asc' },
+              select: { id: true, role: true },
+            },
+          },
+        })
+
+        activeSessionId = created.id
+        userMessageId =
+          created.messages.find(
+            (m: { id: string; role: string }) => m.role === 'USER',
+          )?.id ?? null
+        assistantMessageId =
+          created.messages.find(
+            (m: { id: string; role: string }) => m.role === 'ASSISTANT',
+          )?.id ?? null
+      }
     }
 
     const response: TmdlChatResponse = {
