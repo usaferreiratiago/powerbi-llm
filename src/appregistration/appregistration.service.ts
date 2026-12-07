@@ -1,0 +1,637 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from 'node:crypto';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  CLOUD_APP_PROVIDERS,
+  CloudAppProvider,
+  TestCloudAppRegistrationDto,
+  UpsertCloudAppRegistrationDto,
+} from './dto/appregistration.dto';
+
+export interface CloudAppRegistrationView {
+  id: string;
+  organizationId: string;
+  cloudProvider: CloudAppProvider;
+  displayName: string;
+  environment: string;
+  azureTenantId: string | null;
+  azureClientId: string | null;
+  azureObjectId: string | null;
+  azureRedirectUri: string | null;
+  awsAccountId: string | null;
+  awsRegion: string | null;
+  awsRoleArn: string | null;
+  awsExternalId: string | null;
+  awsClientId: string | null;
+  gcpProjectId: string | null;
+  gcpClientId: string | null;
+  gcpServiceAccountEmail: string | null;
+  gcpRedirectUri: string | null;
+  hasClientSecret: boolean;
+  clientSecretHint: string | null;
+  scopes: string[];
+  metadata: Record<string, unknown> | null;
+  isActive: boolean;
+  lastValidatedAt: Date | null;
+  lastTestStatus: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+@Injectable()
+export class AppRegistrationService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+  ) {}
+
+  private getEncryptionKey(): Buffer {
+    const rawKey =
+      this.config.get<string>('OAUTH_TOKEN_ENCRYPTION_KEY')?.trim() ||
+      this.config.get<string>('OAUTH_STATE_SECRET')?.trim() ||
+      this.config.get<string>('JWT_SECRET')?.trim();
+
+    if (!rawKey) {
+      throw new BadRequestException(
+        'An encryption key or JWT_SECRET must be configured for app registration secrets.',
+      );
+    }
+
+    return createHash('sha256').update(rawKey).digest();
+  }
+
+  private encryptSecret(plainText: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.getEncryptionKey(), iv);
+    const encrypted = Buffer.concat([
+      cipher.update(plainText, 'utf8'),
+      cipher.final(),
+    ]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+  }
+
+  private decryptSecret(cipherText: string): string {
+    const parts = cipherText.split('.');
+    if (parts.length !== 3) {
+      throw new BadRequestException(
+        'Encrypted app registration secret format is invalid.',
+      );
+    }
+    const [ivB64, tagB64, dataB64] = parts;
+    const iv = Buffer.from(ivB64, 'base64url');
+    const tag = Buffer.from(tagB64, 'base64url');
+    const data = Buffer.from(dataB64, 'base64url');
+
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      this.getEncryptionKey(),
+      iv,
+    );
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString(
+      'utf8',
+    );
+  }
+
+  private makeSecretHint(secret: string): string {
+    const trimmed = secret.trim();
+    if (trimmed.length <= 4) {
+      return '****';
+    }
+    return `••••${trimmed.slice(-4)}`;
+  }
+
+  private parseScopes(raw: unknown): string[] {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return raw
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean);
+  }
+
+  private parseMetadata(raw: unknown): Record<string, unknown> | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null;
+    }
+    return raw as Record<string, unknown>;
+  }
+
+  private normalizeProvider(raw: string): CloudAppProvider {
+    const upper = raw.trim().toUpperCase();
+    if ((CLOUD_APP_PROVIDERS as readonly string[]).includes(upper)) {
+      return upper as CloudAppProvider;
+    }
+    throw new BadRequestException(
+      `Unsupported cloud provider "${raw}". Expected one of: ${CLOUD_APP_PROVIDERS.join(', ')}.`,
+    );
+  }
+
+  private validateProviderFields(
+    provider: CloudAppProvider,
+    dto: UpsertCloudAppRegistrationDto,
+    existing?: {
+      azureTenantId: string | null;
+      azureClientId: string | null;
+      awsAccountId: string | null;
+      awsRoleArn: string | null;
+      awsClientId: string | null;
+      gcpProjectId: string | null;
+      gcpClientId: string | null;
+      gcpServiceAccountEmail: string | null;
+    } | null,
+  ): void {
+    if (provider === 'AZURE') {
+      const tenantId =
+        dto.azureTenantId?.trim() || existing?.azureTenantId || '';
+      const clientId =
+        dto.azureClientId?.trim() || existing?.azureClientId || '';
+      if (!tenantId || !clientId) {
+        throw new BadRequestException(
+          'Azure app registrations require azureTenantId and azureClientId.',
+        );
+      }
+    }
+
+    if (provider === 'AWS') {
+      const accountId = dto.awsAccountId?.trim() || existing?.awsAccountId || '';
+      const roleArn = dto.awsRoleArn?.trim() || existing?.awsRoleArn || '';
+      const clientId = dto.awsClientId?.trim() || existing?.awsClientId || '';
+      if (!accountId && !roleArn && !clientId) {
+        throw new BadRequestException(
+          'AWS app registrations require at least one of awsAccountId, awsRoleArn, or awsClientId.',
+        );
+      }
+    }
+
+    if (provider === 'GCP') {
+      const projectId =
+        dto.gcpProjectId?.trim() || existing?.gcpProjectId || '';
+      const clientId = dto.gcpClientId?.trim() || existing?.gcpClientId || '';
+      const saEmail =
+        dto.gcpServiceAccountEmail?.trim() ||
+        existing?.gcpServiceAccountEmail ||
+        '';
+      if (!projectId && !clientId && !saEmail) {
+        throw new BadRequestException(
+          'GCP app registrations require at least one of gcpProjectId, gcpClientId, or gcpServiceAccountEmail.',
+        );
+      }
+    }
+  }
+
+  private async ensureOrganizationExists(organizationId: string): Promise<void> {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { id: true },
+    });
+    if (!org) {
+      throw new NotFoundException(`Organization ${organizationId} not found.`);
+    }
+  }
+
+  private async assertOrgMember(
+    organizationId: string,
+    userId?: string,
+  ): Promise<string> {
+    await this.ensureOrganizationExists(organizationId);
+    if (!userId) {
+      throw new UnauthorizedException('Authentication is required.');
+    }
+    const membership = await this.prisma.membership.findUnique({
+      where: {
+        userId_organizationId: {
+          userId,
+          organizationId,
+        },
+      },
+      select: { role: true },
+    });
+    if (!membership) {
+      throw new ForbiddenException(
+        'You are not a member of this organization.',
+      );
+    }
+    return membership.role;
+  }
+
+  private async assertOrgAdminOrOwner(
+    organizationId: string,
+    userId?: string,
+  ): Promise<void> {
+    const role = await this.assertOrgMember(organizationId, userId);
+    if (!['OWNER', 'ADMIN'].includes(role)) {
+      throw new ForbiddenException(
+        'Only organization owners or admins can manage cloud app registrations.',
+      );
+    }
+  }
+
+  private toView(record: {
+    id: string;
+    organizationId: string;
+    cloudProvider: string;
+    displayName: string;
+    environment: string;
+    azureTenantId: string | null;
+    azureClientId: string | null;
+    azureObjectId: string | null;
+    azureRedirectUri: string | null;
+    awsAccountId: string | null;
+    awsRegion: string | null;
+    awsRoleArn: string | null;
+    awsExternalId: string | null;
+    awsClientId: string | null;
+    gcpProjectId: string | null;
+    gcpClientId: string | null;
+    gcpServiceAccountEmail: string | null;
+    gcpRedirectUri: string | null;
+    clientSecret: string | null;
+    clientSecretHint: string | null;
+    scopes: unknown;
+    metadata: unknown;
+    isActive: boolean;
+    lastValidatedAt: Date | null;
+    lastTestStatus: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+  }): CloudAppRegistrationView {
+    return {
+      id: record.id,
+      organizationId: record.organizationId,
+      cloudProvider: this.normalizeProvider(record.cloudProvider),
+      displayName: record.displayName,
+      environment: record.environment,
+      azureTenantId: record.azureTenantId,
+      azureClientId: record.azureClientId,
+      azureObjectId: record.azureObjectId,
+      azureRedirectUri: record.azureRedirectUri,
+      awsAccountId: record.awsAccountId,
+      awsRegion: record.awsRegion,
+      awsRoleArn: record.awsRoleArn,
+      awsExternalId: record.awsExternalId,
+      awsClientId: record.awsClientId,
+      gcpProjectId: record.gcpProjectId,
+      gcpClientId: record.gcpClientId,
+      gcpServiceAccountEmail: record.gcpServiceAccountEmail,
+      gcpRedirectUri: record.gcpRedirectUri,
+      hasClientSecret: Boolean(record.clientSecret),
+      clientSecretHint: record.clientSecretHint,
+      scopes: this.parseScopes(record.scopes),
+      metadata: this.parseMetadata(record.metadata),
+      isActive: record.isActive,
+      lastValidatedAt: record.lastValidatedAt,
+      lastTestStatus: record.lastTestStatus,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  }
+
+  async listRegistrations(
+    organizationId: string,
+    actorUserId?: string,
+    providerFilter?: string,
+  ): Promise<{ items: CloudAppRegistrationView[] }> {
+    await this.assertOrgMember(organizationId, actorUserId);
+
+    const normalizedProvider = providerFilter
+      ? this.normalizeProvider(providerFilter)
+      : undefined;
+
+    const records = await this.prisma.cloudAppRegistration.findMany({
+      where: {
+        organizationId,
+        ...(normalizedProvider ? { cloudProvider: normalizedProvider } : {}),
+      },
+      orderBy: [{ cloudProvider: 'asc' }, { displayName: 'asc' }],
+    });
+
+    return {
+      items: records.map(
+        (r: Parameters<AppRegistrationService['toView']>[0]) => this.toView(r),
+      ),
+    };
+  }
+
+  async getRegistration(
+    organizationId: string,
+    registrationId: string,
+    actorUserId?: string,
+  ): Promise<CloudAppRegistrationView> {
+    await this.assertOrgMember(organizationId, actorUserId);
+
+    const record = await this.prisma.cloudAppRegistration.findFirst({
+      where: {
+        id: registrationId,
+        organizationId,
+      },
+    });
+
+    if (!record) {
+      throw new NotFoundException(
+        `App registration ${registrationId} not found in organization ${organizationId}.`,
+      );
+    }
+
+    return this.toView(record);
+  }
+
+  async getDecryptedSecret(
+    organizationId: string,
+    registrationId: string,
+    actorUserId?: string,
+  ): Promise<string | null> {
+    await this.assertOrgAdminOrOwner(organizationId, actorUserId);
+
+    const record = await this.prisma.cloudAppRegistration.findFirst({
+      where: {
+        id: registrationId,
+        organizationId,
+      },
+      select: { clientSecret: true },
+    });
+
+    if (!record) {
+      throw new NotFoundException(
+        `App registration ${registrationId} not found in organization ${organizationId}.`,
+      );
+    }
+
+    return record.clientSecret ? this.decryptSecret(record.clientSecret) : null;
+  }
+
+  async upsertRegistration(
+    organizationId: string,
+    dto: UpsertCloudAppRegistrationDto,
+    actorUserId?: string,
+  ): Promise<CloudAppRegistrationView> {
+    await this.assertOrgAdminOrOwner(organizationId, actorUserId);
+
+    const provider = this.normalizeProvider(dto.cloudProvider);
+    const displayName = dto.displayName.trim();
+    if (!displayName) {
+      throw new BadRequestException('displayName is required.');
+    }
+
+    const existing = await this.prisma.cloudAppRegistration.findUnique({
+      where: {
+        organizationId_cloudProvider_displayName: {
+          organizationId,
+          cloudProvider: provider,
+          displayName,
+        },
+      },
+    });
+
+    this.validateProviderFields(provider, dto, existing);
+
+    let encryptedSecret = existing?.clientSecret ?? null;
+    let secretHint = existing?.clientSecretHint ?? null;
+    if (dto.clientSecret !== undefined) {
+      const trimmed = dto.clientSecret.trim();
+      if (trimmed.length > 0) {
+        encryptedSecret = this.encryptSecret(trimmed);
+        secretHint = this.makeSecretHint(trimmed);
+      }
+    }
+
+    const scopes =
+      dto.scopes !== undefined
+        ? this.parseScopes(dto.scopes)
+        : this.parseScopes(existing?.scopes);
+
+    const metadata =
+      dto.metadata !== undefined
+        ? dto.metadata
+        : this.parseMetadata(existing?.metadata);
+
+    const saved = await this.prisma.cloudAppRegistration.upsert({
+      where: {
+        organizationId_cloudProvider_displayName: {
+          organizationId,
+          cloudProvider: provider,
+          displayName,
+        },
+      },
+      create: {
+        organizationId,
+        cloudProvider: provider,
+        displayName,
+        environment: dto.environment?.trim() || 'PRODUCTION',
+        azureTenantId: dto.azureTenantId?.trim() || null,
+        azureClientId: dto.azureClientId?.trim() || null,
+        azureObjectId: dto.azureObjectId?.trim() || null,
+        azureRedirectUri: dto.azureRedirectUri?.trim() || null,
+        awsAccountId: dto.awsAccountId?.trim() || null,
+        awsRegion: dto.awsRegion?.trim() || null,
+        awsRoleArn: dto.awsRoleArn?.trim() || null,
+        awsExternalId: dto.awsExternalId?.trim() || null,
+        awsClientId: dto.awsClientId?.trim() || null,
+        gcpProjectId: dto.gcpProjectId?.trim() || null,
+        gcpClientId: dto.gcpClientId?.trim() || null,
+        gcpServiceAccountEmail: dto.gcpServiceAccountEmail?.trim() || null,
+        gcpRedirectUri: dto.gcpRedirectUri?.trim() || null,
+        clientSecret: encryptedSecret,
+        clientSecretHint: secretHint,
+        scopes,
+        metadata: metadata ?? undefined,
+        isActive: dto.isActive ?? true,
+      },
+      update: {
+        environment:
+          dto.environment !== undefined
+            ? dto.environment.trim() || 'PRODUCTION'
+            : (existing?.environment ?? 'PRODUCTION'),
+        azureTenantId:
+          dto.azureTenantId !== undefined
+            ? dto.azureTenantId.trim() || null
+            : (existing?.azureTenantId ?? null),
+        azureClientId:
+          dto.azureClientId !== undefined
+            ? dto.azureClientId.trim() || null
+            : (existing?.azureClientId ?? null),
+        azureObjectId:
+          dto.azureObjectId !== undefined
+            ? dto.azureObjectId.trim() || null
+            : (existing?.azureObjectId ?? null),
+        azureRedirectUri:
+          dto.azureRedirectUri !== undefined
+            ? dto.azureRedirectUri.trim() || null
+            : (existing?.azureRedirectUri ?? null),
+        awsAccountId:
+          dto.awsAccountId !== undefined
+            ? dto.awsAccountId.trim() || null
+            : (existing?.awsAccountId ?? null),
+        awsRegion:
+          dto.awsRegion !== undefined
+            ? dto.awsRegion.trim() || null
+            : (existing?.awsRegion ?? null),
+        awsRoleArn:
+          dto.awsRoleArn !== undefined
+            ? dto.awsRoleArn.trim() || null
+            : (existing?.awsRoleArn ?? null),
+        awsExternalId:
+          dto.awsExternalId !== undefined
+            ? dto.awsExternalId.trim() || null
+            : (existing?.awsExternalId ?? null),
+        awsClientId:
+          dto.awsClientId !== undefined
+            ? dto.awsClientId.trim() || null
+            : (existing?.awsClientId ?? null),
+        gcpProjectId:
+          dto.gcpProjectId !== undefined
+            ? dto.gcpProjectId.trim() || null
+            : (existing?.gcpProjectId ?? null),
+        gcpClientId:
+          dto.gcpClientId !== undefined
+            ? dto.gcpClientId.trim() || null
+            : (existing?.gcpClientId ?? null),
+        gcpServiceAccountEmail:
+          dto.gcpServiceAccountEmail !== undefined
+            ? dto.gcpServiceAccountEmail.trim() || null
+            : (existing?.gcpServiceAccountEmail ?? null),
+        gcpRedirectUri:
+          dto.gcpRedirectUri !== undefined
+            ? dto.gcpRedirectUri.trim() || null
+            : (existing?.gcpRedirectUri ?? null),
+        clientSecret: encryptedSecret,
+        clientSecretHint: secretHint,
+        scopes,
+        metadata: metadata ?? undefined,
+        isActive:
+          dto.isActive !== undefined ? dto.isActive : (existing?.isActive ?? true),
+      },
+    });
+
+    return this.toView(saved);
+  }
+
+  async deleteRegistration(
+    organizationId: string,
+    registrationId: string,
+    actorUserId?: string,
+  ): Promise<{ deleted: true; id: string }> {
+    await this.assertOrgAdminOrOwner(organizationId, actorUserId);
+
+    const existing = await this.prisma.cloudAppRegistration.findFirst({
+      where: {
+        id: registrationId,
+        organizationId,
+      },
+      select: { id: true },
+    });
+
+    if (!existing) {
+      throw new NotFoundException(
+        `App registration ${registrationId} not found in organization ${organizationId}.`,
+      );
+    }
+
+    await this.prisma.cloudAppRegistration.delete({
+      where: { id: registrationId },
+    });
+
+    return { deleted: true, id: registrationId };
+  }
+
+  async testRegistration(
+    organizationId: string,
+    registrationId: string,
+    dto: TestCloudAppRegistrationDto,
+    actorUserId?: string,
+  ) {
+    await this.assertOrgAdminOrOwner(organizationId, actorUserId);
+    const view = await this.getRegistration(
+      organizationId,
+      registrationId,
+      actorUserId,
+    );
+
+    const issues: string[] = [];
+    if (!view.isActive) {
+      issues.push('App registration is inactive.');
+    }
+
+    if (view.cloudProvider === 'AZURE') {
+      if (!view.azureTenantId) issues.push('Missing Azure Tenant ID.');
+      if (!view.azureClientId) issues.push('Missing Azure Client ID.');
+    } else if (view.cloudProvider === 'AWS') {
+      if (!view.awsAccountId && !view.awsRoleArn && !view.awsClientId) {
+        issues.push('Missing AWS Account ID, Role ARN, or Client ID.');
+      }
+    } else if (view.cloudProvider === 'GCP') {
+      if (
+        !view.gcpProjectId &&
+        !view.gcpClientId &&
+        !view.gcpServiceAccountEmail
+      ) {
+        issues.push(
+          'Missing GCP Project ID, OAuth Client ID, or Service Account email.',
+        );
+      }
+    }
+
+    let discoveryReachable: boolean | null = null;
+    if (dto.probeDiscovery && issues.length === 0) {
+      let discoveryUrl: string | null = null;
+      if (view.cloudProvider === 'AZURE' && view.azureTenantId) {
+        discoveryUrl = `https://login.microsoftonline.com/${encodeURIComponent(view.azureTenantId)}/v2.0/.well-known/openid-configuration`;
+      } else if (view.cloudProvider === 'GCP') {
+        discoveryUrl =
+          'https://accounts.google.com/.well-known/openid-configuration';
+      }
+
+      if (discoveryUrl) {
+        try {
+          const res = await fetch(discoveryUrl, { method: 'GET' });
+          discoveryReachable = res.ok;
+          if (!res.ok) {
+            issues.push(
+              `OIDC discovery endpoint returned HTTP ${res.status}.`,
+            );
+          }
+        } catch (err) {
+          discoveryReachable = false;
+          issues.push(
+            `OIDC discovery probe failed: ${err instanceof Error ? err.message : 'network error'}.`,
+          );
+        }
+      }
+    }
+
+    const healthy = issues.length === 0;
+    const statusLabel = healthy ? 'VALID' : 'INVALID';
+
+    await this.prisma.cloudAppRegistration.update({
+      where: { id: registrationId },
+      data: {
+        lastValidatedAt: new Date(),
+        lastTestStatus: statusLabel,
+      },
+    });
+
+    return {
+      id: view.id,
+      organizationId,
+      cloudProvider: view.cloudProvider,
+      displayName: view.displayName,
+      healthy,
+      status: statusLabel,
+      discoveryReachable,
+      issues,
+    };
+  }
+}

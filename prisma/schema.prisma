@@ -43,19 +43,65 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  companyProfile CompanyProfile?
-  fabricConfig   FabricIntegrationConfig?
-  oktaConfig     OktaIntegrationConfig?
-  vpnConfig      VpnIntegrationConfig?
-  aiConfigs      AiProviderConfig[]
-  tmdlDocuments  TmdlDocument[]
-  memberships    Membership[]
-  semanticModels SemanticModel[]
-  measures       Measure[]
-  glossaryTerms  GlossaryTerm[]
-  auditLogs      AuditLog[]
+  companyProfile   CompanyProfile?
+  fabricConfig     FabricIntegrationConfig?
+  oktaConfig       OktaIntegrationConfig?
+  vpnConfig        VpnIntegrationConfig?
+  appRegistrations CloudAppRegistration[]
+  aiConfigs        AiProviderConfig[]
+  tmdlDocuments    TmdlDocument[]
+  memberships      Membership[]
+  semanticModels   SemanticModel[]
+  measures         Measure[]
+  glossaryTerms    GlossaryTerm[]
+  auditLogs        AuditLog[]
 
   @@map("organizations")
+}
+
+model CloudAppRegistration {
+  id                     String       @id @default(uuid(7))
+  organizationId         String
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  cloudProvider          String       // AZURE | AWS | GCP
+  displayName            String
+  environment            String       @default("PRODUCTION")
+
+  // Azure App Registration / Entra ID
+  azureTenantId          String?
+  azureClientId          String?
+  azureObjectId          String?
+  azureRedirectUri       String?
+
+  // AWS App Registration / IAM / OIDC
+  awsAccountId           String?
+  awsRegion              String?
+  awsRoleArn             String?
+  awsExternalId          String?
+  awsClientId            String?
+
+  // GCP App Registration / OAuth Client / Workload Identity
+  gcpProjectId           String?
+  gcpClientId            String?
+  gcpServiceAccountEmail String?
+  gcpRedirectUri         String?
+
+  // Encrypted at application layer (AES-256-GCM) before persistence.
+  clientSecret           String?
+  clientSecretHint       String?
+  scopes                 Json         @default("[]")
+  metadata               Json?
+  isActive               Boolean      @default(true)
+  lastValidatedAt        DateTime?
+  lastTestStatus         String?
+
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+
+  @@unique([organizationId, cloudProvider, displayName])
+  @@index([organizationId, cloudProvider])
+  @@map("cloud_app_registrations")
 }
 
 model OktaIntegrationConfig {
