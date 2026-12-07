@@ -4,6 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
 import {
   createCipheriv,
   createDecipheriv,
@@ -26,6 +27,7 @@ export interface AiProviderCatalogItem {
   provider: AiProvider
   name: string
   defaultModel: string
+  defaultBaseUrl: string
   envKeyName: string
   models: AiModelOption[]
 }
@@ -35,6 +37,7 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
     provider: AiProvider.CLAUDE,
     name: 'Claude (Anthropic)',
     defaultModel: 'claude-sonnet-4-5',
+    defaultBaseUrl: 'https://api.anthropic.com/v1/messages',
     envKeyName: 'ANTHROPIC_API_KEY',
     models: [
       { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', recommended: true },
@@ -46,6 +49,7 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
     provider: AiProvider.GEMINI,
     name: 'Gemini (Google)',
     defaultModel: 'gemini-2.5-flash',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     envKeyName: 'GEMINI_API_KEY',
     models: [
       { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', recommended: true },
@@ -57,6 +61,7 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
     provider: AiProvider.OPENAI,
     name: 'OpenAI',
     defaultModel: 'gpt-4.1',
+    defaultBaseUrl: 'https://api.openai.com/v1/chat/completions',
     envKeyName: 'OPENAI_API_KEY',
     models: [
       { id: 'gpt-4.1', label: 'GPT-4.1', recommended: true },
@@ -68,6 +73,7 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
     provider: AiProvider.DEEPSEEK,
     name: 'DeepSeek',
     defaultModel: 'deepseek-chat',
+    defaultBaseUrl: 'https://api.deepseek.com/chat/completions',
     envKeyName: 'DEEPSEEK_API_KEY',
     models: [
       { id: 'deepseek-chat', label: 'DeepSeek Chat (V3)', recommended: true },
@@ -83,10 +89,12 @@ export class AiService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly config: ConfigService,
   ) {
     const secret =
-      process.env.AI_ENCRYPTION_SECRET ||
-      process.env.JWT_SECRET ||
+      this.config.get<string>('AI_ENCRYPTION_SECRET')?.trim() ||
+      this.config.get<string>('OAUTH_TOKEN_ENCRYPTION_KEY')?.trim() ||
+      this.config.get<string>('JWT_SECRET')?.trim() ||
       'powerbi-llm-local-ai-key-secret'
     this.encryptionKey = scryptSync(secret, 'powerbi-llm-ai-salt', 32)
   }
@@ -116,6 +124,10 @@ export class AiService {
       )
     }
     return item
+  }
+
+  private getEnvApiKey(catalog: AiProviderCatalogItem): string {
+    return this.config.get<string>(catalog.envKeyName)?.trim() || ''
   }
 
   private encryptSecret(plainText: string): {
@@ -160,23 +172,21 @@ export class AiService {
     ]).toString('utf8')
   }
 
-  private async ensureOrganization(orgId: string) {
+  private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: orgId },
       select: { id: true },
     })
 
     if (!org) {
-      throw new NotFoundException('Organization not found.')
+      throw new NotFoundException(`Organization ${orgId} not found.`)
     }
   }
 
   private serializeConfig(record: AiProviderConfig) {
     const provider = this.toDtoProvider(record.provider)
     const catalog = this.getProviderCatalog(provider)
-    const envFallbackAvailable = Boolean(
-      process.env[catalog.envKeyName]?.trim(),
-    )
+    const envFallbackAvailable = Boolean(this.getEnvApiKey(catalog))
 
     return {
       id: record.id,
@@ -218,9 +228,7 @@ export class AiService {
       }
 
       const catalog = this.getProviderCatalog(provider)
-      const envFallbackAvailable = Boolean(
-        process.env[catalog.envKeyName]?.trim(),
-      )
+      const envFallbackAvailable = Boolean(this.getEnvApiKey(catalog))
 
       return {
         id: null,
@@ -365,7 +373,7 @@ export class AiService {
 
     if (!existing) {
       throw new NotFoundException(
-        `No saved AI configuration found for ${provider}.`,
+        `No saved AI configuration found for ${provider} in organization ${orgId}.`,
       )
     }
 
@@ -405,16 +413,23 @@ export class AiService {
     const providerConfig = allConfigs.find(
       (c) => this.toDtoProvider(c.provider) === provider,
     )
+
+    if (providerConfig && !providerConfig.isActive && !dto.provider) {
+      throw new BadRequestException(
+        `AI provider ${catalog.name} is inactive for organization ${orgId}.`,
+      )
+    }
+
     const model =
       dto.model?.trim() || providerConfig?.model || catalog.defaultModel
 
     const apiKey = providerConfig?.encryptedKey
       ? this.decryptSecret(providerConfig.encryptedKey)
-      : process.env[catalog.envKeyName]?.trim() || ''
+      : this.getEnvApiKey(catalog)
 
     if (!apiKey) {
       throw new BadRequestException(
-        `No API key configured for ${catalog.name}. Add an API key in AI settings for this organization.`,
+        `No API key configured for ${catalog.name}. Add an API key in AI settings for organization ${orgId}.`,
       )
     }
 
@@ -425,6 +440,7 @@ export class AiService {
 
     return {
       provider,
+      catalog,
       model,
       apiKey,
       prompt: dto.prompt,
@@ -626,6 +642,7 @@ export class AiService {
     })
 
     return {
+      organizationId: orgId,
       provider: ctx.provider,
       model: ctx.model,
       output,

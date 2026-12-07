@@ -22,7 +22,7 @@ export enum AiProvider {
 
 export class SaveAiConfigDto {
   @ApiProperty({
-    description: 'AI provider to configure.',
+    description: 'AI provider to configure for the organization.',
     enum: AiProvider,
     example: AiProvider.CLAUDE,
   })
@@ -50,8 +50,19 @@ export class SaveAiConfigDto {
   apiKey?: string | null
 
   @ApiPropertyOptional({
+    description: 'Optional custom API base URL override for this provider.',
+    example: 'https://api.anthropic.com/v1/messages',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  baseUrl?: string | null
+
+  @ApiPropertyOptional({
     description: 'Optional default system prompt for this provider.',
-    example: 'You are a senior analytics and semantic model governance assistant.',
+    example:
+      'You are a senior analytics and semantic model governance assistant.',
     nullable: true,
   })
   @IsOptional()
@@ -84,7 +95,8 @@ export class SaveAiConfigDto {
   maxTokens?: number
 
   @ApiPropertyOptional({
-    description: 'Whether this provider configuration is active.',
+    description:
+      'Whether this provider configuration is active and set as the organization default.',
     example: true,
     default: true,
   })

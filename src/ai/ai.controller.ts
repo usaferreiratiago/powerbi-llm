@@ -41,7 +41,8 @@ export class AiController {
   @Get('configs')
   @Roles(Role.VIEWER)
   @ApiOperation({
-    summary: 'List AI provider configurations and key status for the organization',
+    summary:
+      'List AI provider configurations and key status for the organization',
   })
   listConfigs(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return this.aiService.listConfigs(orgId)
@@ -50,7 +51,8 @@ export class AiController {
   @Put('config')
   @Roles(Role.ADMIN)
   @ApiOperation({
-    summary: 'Save AI provider, selected model, and API key for the organization',
+    summary:
+      'Save AI provider, selected model, and API key for the organization',
   })
   saveConfig(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -64,7 +66,8 @@ export class AiController {
   @HttpCode(204)
   @Roles(Role.ADMIN)
   @ApiOperation({
-    summary: 'Delete saved AI provider configuration for the organization',
+    summary:
+      'Delete saved AI provider configuration for the organization',
   })
   deleteConfig(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -77,7 +80,8 @@ export class AiController {
   @Post('generate')
   @Roles(Role.EDITOR)
   @ApiOperation({
-    summary: 'Generate a response using the selected or active AI provider and model',
+    summary:
+      'Generate a response using the selected or active organization AI provider and model',
   })
   generate(
     @Param('orgId', ParseUUIDPipe) orgId: string,
