@@ -43,9 +43,11 @@ function makeEncryptedTestValue(plainText: string, seed: string): string {
 
 const DELEGATED_FABRIC_TOKEN = 'msal-delegated-fabric-token'
 const FABRIC_SCOPE = 'https://api.fabric.microsoft.com/.default'
+const TEST_OAUTH_ENCRYPTION_KEY =
+  '0123456789abcdef0123456789abcdef0123456789abcdef'
 
 describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
-  let app: INestApplication
+  let app: INestApplication | undefined
   let originalFetch: typeof global.fetch
   let fetchMock: FetchMock
   let auditRecordMock: AsyncMock
@@ -155,6 +157,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       async () => DELEGATED_FABRIC_TOKEN,
     )
 
+    process.env.OAUTH_TOKEN_ENCRYPTION_KEY = TEST_OAUTH_ENCRYPTION_KEY
     process.env.FABRIC_POWERBI_MCP_URL =
       'https://api.fabric.microsoft.com/v1/mcp/powerbi'
     process.env.FABRIC_MCP_TIMEOUT_MS = '5000'
@@ -168,7 +171,11 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
   })
 
   afterEach(async () => {
-    await app.close()
+    if (app) {
+      await app.close()
+      app = undefined
+    }
+    delete process.env.OAUTH_TOKEN_ENCRYPTION_KEY
     delete process.env.FABRIC_POWERBI_MCP_URL
     delete process.env.FABRIC_MCP_TIMEOUT_MS
     delete process.env.FABRIC_ENCRYPTION_KEY
@@ -184,7 +191,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
 
   describe('GET /api/v1/organizations/:orgId/fabric/status', () => {
     it('reports delegated-token readiness and organization semantic model count', async () => {
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/status`)
         .query({ probe: 'true' })
         .expect(200)
@@ -229,7 +236,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         new Error('MSAL cache is empty'),
       )
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/status`)
         .query({ probe: 'true' })
         .expect(200)
@@ -241,10 +248,10 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
 
     it('reports hasDefaultToken=false when no tenant ID is configured', async () => {
       delete process.env.ENTRA_TENANT_ID
-      await app.close()
+      await app?.close()
       app = await createTestApp()
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/status`)
         .query({ probe: 'true' })
         .expect(200)
@@ -257,7 +264,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
 
     it('returns 404 when the organization does not exist', async () => {
-      await request(app.getHttpServer())
+      await request(app!.getHttpServer())
         .get(
           '/api/v1/organizations/01a22c59-0b0a-7139-9a14-3603e1deac00/fabric/status',
         )
@@ -265,7 +272,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
 
     it('rejects non-UUID organization IDs with 400', async () => {
-      await request(app.getHttpServer())
+      await request(app!.getHttpServer())
         .get('/api/v1/organizations/not-a-uuid/fabric/status')
         .expect(400)
     })
@@ -277,7 +284,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
 
   describe('GET, PUT & DELETE /api/v1/organizations/:orgId/fabric/config', () => {
     it('returns default environment-backed configuration when no DB row exists', async () => {
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .get(`/api/v1/organizations/${orgId}/fabric/config`)
         .expect(200)
 
@@ -327,7 +334,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
           updatedAt: new Date().toISOString(),
         })
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .put(`/api/v1/organizations/${orgId}/fabric/config`)
         .send({
           entraClientId: 'entra-client-id',
@@ -363,7 +370,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         organizationId: orgId,
       })
 
-      await request(app.getHttpServer())
+      await request(app!.getHttpServer())
         .delete(`/api/v1/organizations/${orgId}/fabric/config`)
         .expect(204)
 
@@ -407,7 +414,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
           }),
       }))
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/list`)
         .send({ workspaceId: 'ws-123', tmdlVersion: 'enriched' })
         .expect(200)
@@ -463,7 +470,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
           }),
       }))
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/call`)
         .send({
           toolName: 'ExecuteQuery',
@@ -496,7 +503,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
     })
 
     it('returns 400 when toolName is missing', async () => {
-      await request(app.getHttpServer())
+      await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/tools/call`)
         .send({ arguments: {} })
         .expect(400)
@@ -524,7 +531,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
           }),
       }))
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({
           method: 'initialize',
@@ -547,7 +554,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         new Error('No delegated token in cache'),
       )
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
         .expect(503)
@@ -568,7 +575,7 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         text: async () => JSON.stringify({ error: 'Insufficient privileges' }),
       }))
 
-      const response = await request(app.getHttpServer())
+      const response = await request(app!.getHttpServer())
         .post(`/api/v1/organizations/${orgId}/fabric/mcp/rpc`)
         .send({ method: 'tools/list' })
         .expect(502)
