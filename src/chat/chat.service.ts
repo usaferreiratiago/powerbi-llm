@@ -81,6 +81,10 @@ type NormalizedGlossaryItem = {
   synonyms: string[]
 }
 
+type SessionWithCount = ChatSession & {
+  _count?: { messages: number }
+}
+
 @Injectable()
 export class ChatService {
   constructor(
@@ -159,9 +163,7 @@ export class ChatService {
     )
   }
 
-  private toSessionSummary(
-    session: ChatSession & { _count?: { messages: number } },
-  ): ChatSessionSummary {
+  private toSessionSummary(session: SessionWithCount): ChatSessionSummary {
     return {
       id: session.id,
       organizationId: session.organizationId,
@@ -535,22 +537,25 @@ export class ChatService {
     const limit =
       options?.limit && options.limit > 0 ? Math.min(options.limit, 100) : 50
 
-    const sessions = await this.prisma.chatSession.findMany({
-      where: {
-        organizationId: orgId,
-        ...(options?.userId?.trim() ? { userId: options.userId.trim() } : {}),
-        ...(options?.semanticModelId?.trim()
-          ? { semanticModelId: options.semanticModelId.trim() }
-          : {}),
-      },
-      include: {
-        _count: { select: { messages: true } },
-      },
-      orderBy: [{ isPinned: 'desc' }, { updatedAt: 'desc' }],
-      take: limit,
-    })
+    const sessions: SessionWithCount[] =
+      await this.prisma.chatSession.findMany({
+        where: {
+          organizationId: orgId,
+          ...(options?.userId?.trim() ? { userId: options.userId.trim() } : {}),
+          ...(options?.semanticModelId?.trim()
+            ? { semanticModelId: options.semanticModelId.trim() }
+            : {}),
+        },
+        include: {
+          _count: { select: { messages: true } },
+        },
+        orderBy: [{ isPinned: 'desc' }, { updatedAt: 'desc' }],
+        take: limit,
+      })
 
-    return sessions.map((session) => this.toSessionSummary(session))
+    return sessions.map((session: SessionWithCount) =>
+      this.toSessionSummary(session),
+    )
   }
 
   async getSession(
@@ -581,7 +586,9 @@ export class ChatService {
 
     return {
       ...this.toSessionSummary(session),
-      messages: session.messages.map((msg) => this.toMessageView(msg)),
+      messages: session.messages.map((msg: ChatMessage) =>
+        this.toMessageView(msg),
+      ),
     }
   }
 
@@ -708,8 +715,10 @@ export class ChatService {
 
       if (!dto.history || dto.history.length === 0) {
         effectiveHistory = existingSession.messages
-          .filter((m) => m.role === 'USER' || m.role === 'ASSISTANT')
-          .map((m) => ({
+          .filter(
+            (m: ChatMessage) => m.role === 'USER' || m.role === 'ASSISTANT',
+          )
+          .map((m: ChatMessage) => ({
             role: m.role === 'USER' ? 'user' : 'assistant',
             content: m.content,
           }))
