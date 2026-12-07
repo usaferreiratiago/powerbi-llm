@@ -51,6 +51,17 @@ type AiGenerateResponse = {
   output: string
 }
 
+function registerWithIp(
+  app: TestContext['app'],
+  ip: string,
+  overrides?: { email?: string; password?: string; name?: string },
+) {
+  return registerUser(app, {
+    ...overrides,
+    headers: { 'x-forwarded-for': ip },
+  } as Parameters<typeof registerUser>[1])
+}
+
 describe('Multi-tenant AI provider configuration and generation endpoints (e2e)', () => {
   let ctx: TestContext
 
@@ -71,7 +82,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('GET /ai/providers returns Claude, Gemini, OpenAI, and DeepSeek with available models', async () => {
-    const user = await registerUser(ctx.app)
+    const user = await registerWithIp(ctx.app, '10.0.1.1')
 
     const res = await request(ctx.app.getHttpServer())
       .get(`/api/v1/organizations/${user.organizationId}/ai/providers`)
@@ -94,7 +105,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('PUT /ai/config saves and updates provider, model, and encrypted API key without exposing raw secret', async () => {
-    const user = await registerUser(ctx.app)
+    const user = await registerWithIp(ctx.app, '10.0.1.2')
     const rawKey = 'sk-test-secret-key-9876'
 
     const savedRes = await request(ctx.app.getHttpServer())
@@ -158,7 +169,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('POST /ai/generate uses the configured provider API key and returns generated text scoped to the organization', async () => {
-    const user = await registerUser(ctx.app)
+    const user = await registerWithIp(ctx.app, '10.0.1.3')
 
     await request(ctx.app.getHttpServer())
       .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
@@ -215,7 +226,7 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('DELETE /ai/configs/:provider removes a saved provider configuration for the organization', async () => {
-    const user = await registerUser(ctx.app)
+    const user = await registerWithIp(ctx.app, '10.0.1.4')
 
     await request(ctx.app.getHttpServer())
       .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
@@ -246,8 +257,12 @@ describe('Multi-tenant AI provider configuration and generation endpoints (e2e)'
   })
 
   it('isolates AI configurations across organizations and rejects invalid payloads', async () => {
-    const alice = await registerUser(ctx.app, { email: 'alice@ai.test' })
-    const bob = await registerUser(ctx.app, { email: 'bob@ai.test' })
+    const alice = await registerWithIp(ctx.app, '10.0.1.5', {
+      email: 'alice@ai.test',
+    })
+    const bob = await registerWithIp(ctx.app, '10.0.1.6', {
+      email: 'bob@ai.test',
+    })
 
     await request(ctx.app.getHttpServer())
       .put(`/api/v1/organizations/${alice.organizationId}/ai/config`)
