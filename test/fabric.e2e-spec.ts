@@ -22,7 +22,6 @@ import { AuditService } from '../src/audit/audit.service'
 import { MicrosoftTokenService } from '../src/auth/microsoft/microsoft-token.service'
 import { OrgAccessGuard } from '../src/common/guards/org-access.guard'
 import { FabricModule } from '../src/fabric/fabric.module'
-import { FabricService } from '../src/fabric/fabric.service'
 import { PrismaService } from '../src/prisma/prisma.service'
 
 type AsyncMock = jest.Mock<(...args: never[]) => Promise<unknown>>
@@ -200,7 +199,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       expect(fabricConfigFindUniqueMock).toHaveBeenCalledWith({
         where: { organizationId: orgId },
       })
-      // The hosted endpoint probes MSAL for the current user.
       expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
         actorId,
         tenantId,
@@ -223,7 +221,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         semanticModelCount: 3,
         probeRequested: true,
       })
-      // MSAL succeeded — no error is reported.
       expect(response.body.delegatedTokenError).toBeUndefined()
     })
 
@@ -244,7 +241,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
 
     it('reports hasDefaultToken=false when no tenant ID is configured', async () => {
       delete process.env.ENTRA_TENANT_ID
-      // Rebuild the app so ConfigService re-reads the env.
       await app.close()
       app = await createTestApp()
 
@@ -257,7 +253,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       expect(response.body.delegatedTokenError).toMatch(
         /No Microsoft tenant ID/i,
       )
-      // MSAL should not be called when the tenant is missing.
       expect(getAccessTokenForFabricMock).not.toHaveBeenCalled()
     })
 
@@ -417,7 +412,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         .send({ workspaceId: 'ws-123', tmdlVersion: 'enriched' })
         .expect(200)
 
-      // Hosted endpoint → MSAL is consulted with the actor + tenant.
       expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
         actorId,
         tenantId,
@@ -482,7 +476,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
         })
         .expect(200)
 
-      // Override short-circuits MSAL.
       expect(getAccessTokenForFabricMock).not.toHaveBeenCalled()
 
       const [, calledInit] = fetchMock.mock.calls[0]
@@ -584,7 +577,6 @@ describe('Multi-tenant Fabric Power BI MCP endpoints (e2e)', () => {
       expect(response.body.wwwAuthenticate).toBe(
         'Bearer error="insufficient_scope"',
       )
-      // MSAL provided the token; the upstream server rejected it.
       expect(getAccessTokenForFabricMock).toHaveBeenCalledWith(
         actorId,
         tenantId,
