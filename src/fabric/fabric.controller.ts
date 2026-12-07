@@ -79,9 +79,14 @@ export class FabricController {
   })
   getStatus(
     @Param('orgId', ParseUUIDPipe) orgId: string,
+    @CurrentUser() user: AuthUser,
     @Query() query: FabricHealthQueryDto,
   ) {
-    return this.fabricService.getConnectionStatus(orgId, query.probe ?? true)
+    return this.fabricService.getConnectionStatus(
+      orgId,
+      user.sub,
+      query.probe ?? true,
+    )
   }
 
   @Post('mcp/tools/list')
