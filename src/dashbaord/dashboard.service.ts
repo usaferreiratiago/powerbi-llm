@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service'
 import {
   DASHBOARD_PAGE_VALUES,
   DashboardQueryDto,
+  ExportArtifactFormat,
   ExportDashboardPbipDto,
 } from './dto/dashboard.dto'
 
@@ -66,8 +67,14 @@ export type DashboardSummaryResponse = {
 
 export type GeneratedPbipBundle = {
   projectName: string
+  artifactFormat: ExportArtifactFormat
   files: Record<string, string>
   summary: DashboardSummaryResponse
+}
+
+type ZipEntry = {
+  path: string
+  content: string | Buffer
 }
 
 @Injectable()
@@ -76,6 +83,25 @@ export class DashboardService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
   ) {}
+
+  resolveArtifactFormat(
+    dto?: Pick<ExportDashboardPbipDto, 'format' | 'artifactFormat' | 'target'>,
+  ): ExportArtifactFormat {
+    const candidate =
+      dto?.artifactFormat ?? dto?.target ?? dto?.format ?? 'json'
+    const normalized = String(candidate).trim().toLowerCase().replace(/^\./, '')
+    if (
+      normalized === 'json' ||
+      normalized === 'zip' ||
+      normalized === 'pbi' ||
+      normalized === 'pbir' ||
+      normalized === 'pbip' ||
+      normalized === 'pbix'
+    ) {
+      return normalized
+    }
+    return 'json'
+  }
 
   private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
@@ -131,6 +157,15 @@ export class DashboardService {
 
   private escapeMString(value: string): string {
     return value.replace(/"/g, '""').replace(/\r?\n/g, ' ')
+  }
+
+  private escapeXml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;')
   }
 
   private parseTmdlObjects(doc: {
@@ -398,6 +433,7 @@ export class DashboardService {
       includeObjects: true,
     })
 
+    const artifactFormat = this.resolveArtifactFormat(dto)
     const rawTitle = dto.title?.trim() || 'Semantic Model Monitor'
     const projectName =
       rawTitle.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
@@ -410,8 +446,11 @@ export class DashboardService {
 
     const files: Record<string, string> = {}
 
+    // .pbip root project & .pbi local project metadata
     files[`${projectName}.pbip`] = JSON.stringify(
       {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/pbip/pbipProperties/1.0.0/schema.json',
         version: '1.0',
         artifacts: [{ report: { path: `${projectName}.Report` } }],
         settings: { enableAutoRecovery: true },
@@ -420,12 +459,48 @@ export class DashboardService {
       2,
     )
 
+    files['.pbi/localSettings.json'] = JSON.stringify(
+      {
+        version: '1.0',
+        artifactFormat,
+        organizationId: orgId,
+        generatedAtUtc: summary.generatedAtUtc,
+      },
+      null,
+      2,
+    )
+
+    files['.pbi/editorSettings.json'] = JSON.stringify(
+      {
+        version: '1.0',
+        modelSettings: {
+          enableDirectQueryWarning: true,
+          liveConnectRefreshWarning: true,
+        },
+      },
+      null,
+      2,
+    )
+
+    // .pbir report reference & PBIR definition files
     files[`${projectName}.Report/definition.pbir`] = JSON.stringify(
       {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/item/report/definitionProperties/1.0.0/schema.json',
         version: '4.0',
         datasetReference: {
           byPath: { path: `../${projectName}.SemanticModel` },
         },
+      },
+      null,
+      2,
+    )
+
+    files[`${projectName}.Report/definition/version.json`] = JSON.stringify(
+      {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/versionMetadata/1.0.0/schema.json',
+        version: '2.0.0',
       },
       null,
       2,
@@ -441,6 +516,17 @@ export class DashboardService {
           displayName,
         })),
         summary,
+      },
+      null,
+      2,
+    )
+
+    files[`${projectName}.Report/definition/pages/pages.json`] = JSON.stringify(
+      {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/item/report/definition/pagesMetadata/1.0.0/schema.json',
+        pageOrder: pages.map((_, idx) => `page_${idx + 1}`),
+        activePageName: 'page_1',
       },
       null,
       2,
@@ -464,11 +550,20 @@ export class DashboardService {
         )
     })
 
+    // SemanticModel + TMDL definition
     files[`${projectName}.SemanticModel/definition.pbism`] = JSON.stringify(
-      { version: '1.0', settings: {} },
+      {
+        $schema:
+          'https://developer.microsoft.com/json-schemas/fabric/item/semanticModel/definitionProperties/1.0.0/schema.json',
+        version: '4.2',
+        settings: {},
+      },
       null,
       2,
     )
+
+    files[`${projectName}.SemanticModel/definition/database.tmdl`] =
+      'database\n\tcompatibilityLevel: 1606\n'
 
     const safeTitleTmdl = this.escapeTmdlString(rawTitle)
     const safeMaturityStage = this.escapeMString(summary.kpis.maturityStage)
@@ -491,7 +586,7 @@ export class DashboardService {
             .join(',\n')
         : '            {"No Documents", "", "NONE", 0, 0, ""}'
 
-    files[`${projectName}.SemanticModel/definition/model.tmdl`] = [
+    const tmdlContent = [
       'model SemanticModelGovernance',
       '\tculture: en-US',
       '\tdefaultPowerBIDataSourceVersion: powerBI_V3',
@@ -517,16 +612,16 @@ export class DashboardService {
       '\t\tdataType: string',
       '\t\tsourceColumn: GeneratedAtUtc',
       '',
-      `\tmeasure 'MCP Ready %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "McpReadyPct")`,
+      '\tmeasure \'MCP Ready %\' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "McpReadyPct")',
       '\t\tformatString: 0.00"%"',
       '',
-      `\tmeasure 'Metadata Completeness %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "CompletenessPct")`,
+      '\tmeasure \'Metadata Completeness %\' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "CompletenessPct")',
       '\t\tformatString: 0.00"%"',
       '',
-      `\tmeasure 'Object Readiness %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ReadinessPct")`,
+      '\tmeasure \'Object Readiness %\' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ReadinessPct")',
       '\t\tformatString: 0.00"%"',
       '',
-      `\tmeasure 'Manual Review %' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ManualReviewPct")`,
+      '\tmeasure \'Manual Review %\' = CALCULATE(AVERAGE(GovernanceMetrics[MetricValue]), GovernanceMetrics[MetricName] = "ManualReviewPct")',
       '\t\tformatString: 0.00"%"',
       '',
       '\tpartition GovernanceMetrics-partition = m',
@@ -593,6 +688,7 @@ export class DashboardService {
       '\t\t\t\t    Source',
     ].join('\n')
 
+    files[`${projectName}.SemanticModel/definition/model.tmdl`] = tmdlContent
     files['data/summary.json'] = JSON.stringify(summary, null, 2)
 
     await this.audit.record({
@@ -603,6 +699,7 @@ export class DashboardService {
       entityId: orgId,
       metadata: {
         projectName,
+        artifactFormat,
         pagesCount: pages.length,
         mcpReadyPct: summary.kpis.mcpReadyPct,
       },
@@ -610,12 +707,13 @@ export class DashboardService {
 
     return {
       projectName,
+      artifactFormat,
       files,
       summary,
     }
   }
 
-  buildZipBuffer(bundle: GeneratedPbipBundle): Buffer {
+  private createZipArchive(entries: ZipEntry[]): Buffer {
     const crcTable = new Uint32Array(256)
     for (let i = 0; i < 256; i += 1) {
       let c = i
@@ -637,13 +735,12 @@ export class DashboardService {
     const centralParts: Buffer[] = []
     let offset = 0
 
-    for (const [relativePath, content] of Object.entries(bundle.files)) {
-      const normalizedPath = `${bundle.projectName}/${relativePath}`.replace(
-        /\\/g,
-        '/',
-      )
+    for (const entry of entries) {
+      const normalizedPath = entry.path.replace(/\\/g, '/').replace(/^\/+/, '')
       const nameBuf = Buffer.from(normalizedPath, 'utf8')
-      const dataBuf = Buffer.from(content, 'utf8')
+      const dataBuf = Buffer.isBuffer(entry.content)
+        ? entry.content
+        : Buffer.from(entry.content, 'utf8')
       const checksum = crc32(dataBuf)
 
       const localHeader = Buffer.alloc(30)
@@ -685,7 +782,7 @@ export class DashboardService {
     }
 
     const centralDir = Buffer.concat(centralParts)
-    const entryCount = Object.keys(bundle.files).length
+    const entryCount = entries.length
 
     const eocd = Buffer.alloc(22)
     eocd.writeUInt32LE(0x06054b50, 0)
@@ -698,5 +795,148 @@ export class DashboardService {
     eocd.writeUInt16LE(0, 20)
 
     return Buffer.concat([...localParts, centralDir, eocd])
+  }
+
+  buildZipBuffer(
+    bundle: GeneratedPbipBundle,
+    mode: 'zip' | 'pbip' | 'pbi' | 'pbir' = 'zip',
+  ): Buffer {
+    const entries: ZipEntry[] = []
+
+    for (const [relativePath, content] of Object.entries(bundle.files)) {
+      if (mode === 'pbi') {
+        if (
+          relativePath.endsWith('.pbip') ||
+          relativePath.startsWith('.pbi/')
+        ) {
+          entries.push({
+            path: `${bundle.projectName}/${relativePath}`,
+            content,
+          })
+        }
+        continue
+      }
+
+      if (mode === 'pbir') {
+        if (
+          relativePath.includes('.Report/') ||
+          relativePath.endsWith('.pbir')
+        ) {
+          entries.push({
+            path: `${bundle.projectName}/${relativePath}`,
+            content,
+          })
+        }
+        continue
+      }
+
+      entries.push({
+        path: `${bundle.projectName}/${relativePath}`,
+        content,
+      })
+    }
+
+    if (entries.length === 0) {
+      for (const [relativePath, content] of Object.entries(bundle.files)) {
+        entries.push({
+          path: `${bundle.projectName}/${relativePath}`,
+          content,
+        })
+      }
+    }
+
+    return this.createZipArchive(entries)
+  }
+
+  buildPbixBuffer(bundle: GeneratedPbipBundle): Buffer {
+    const safeProjectName = this.escapeXml(bundle.projectName)
+    const tmdlEntry =
+      bundle.files[`${bundle.projectName}.SemanticModel/definition/model.tmdl`] ??
+      ''
+    const reportJsonEntry =
+      bundle.files[`${bundle.projectName}.Report/definition/report.json`] ?? '{}'
+
+    const contentTypesXml = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+      '  <Default Extension="json" ContentType="application/json" />',
+      '  <Default Extension="tmdl" ContentType="text/plain; charset=utf-8" />',
+      '  <Default Extension="xml" ContentType="application/xml" />',
+      '  <Override PartName="/Version" ContentType="text/plain; charset=utf-8" />',
+      '  <Override PartName="/Report/Layout" ContentType="application/json" />',
+      '  <Override PartName="/DataModelSchema" ContentType="application/json" />',
+      '</Types>',
+    ].join('\n')
+
+    const reportLayoutJson = JSON.stringify(
+      {
+        id: 0,
+        reportId: bundle.summary.organizationId,
+        name: safeProjectName,
+        generatedAtUtc: bundle.summary.generatedAtUtc,
+        config: JSON.stringify({
+          version: '5.55',
+          themeCollection: {
+            baseTheme: {
+              name: 'CY26SU07',
+              version: '5.55',
+              type: 2,
+            },
+          },
+          activeSectionIndex: 0,
+          defaultDrillFilterOtherVisuals: true,
+        }),
+        sections: (
+          bundle.summary as DashboardSummaryResponse & {
+            pages?: string[]
+          }
+        ).byDocument
+          ? [
+              {
+                id: 0,
+                name: 'ReportSection1',
+                displayName: 'Semantic Model',
+                width: 1280,
+                height: 720,
+                displayOption: 1,
+                visualContainers: [],
+              },
+            ]
+          : [],
+        sourceReportDefinition: JSON.parse(reportJsonEntry),
+      },
+      null,
+      2,
+    )
+
+    const dataModelSchemaJson = JSON.stringify(
+      {
+        name: safeProjectName,
+        compatibilityLevel: 1606,
+        generatedAtUtc: bundle.summary.generatedAtUtc,
+        kpis: bundle.summary.kpis,
+        counts: bundle.summary.counts,
+        tmdlDefinition: tmdlEntry,
+      },
+      null,
+      2,
+    )
+
+    const pbixEntries: ZipEntry[] = [
+      { path: '[Content_Types].xml', content: contentTypesXml },
+      { path: 'Version', content: '1.0' },
+      { path: 'Report/Layout', content: reportLayoutJson },
+      { path: 'DataModelSchema', content: dataModelSchemaJson },
+      {
+        path: 'SemanticModel/definition/model.tmdl',
+        content: tmdlEntry,
+      },
+      {
+        path: 'Metadata/summary.json',
+        content: JSON.stringify(bundle.summary, null, 2),
+      },
+    ]
+
+    return this.createZipArchive(pbixEntries)
   }
 }

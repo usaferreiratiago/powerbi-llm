@@ -55,12 +55,35 @@ export class DashboardController {
       dto,
     )
 
-    if (dto.format === 'zip') {
-      const zipBuffer = this.dashboardService.buildZipBuffer(bundle)
+    const requestedFormat = this.dashboardService.resolveArtifactFormat(dto)
+
+    if (requestedFormat === 'pbix') {
+      const pbixBuffer = this.dashboardService.buildPbixBuffer(bundle)
+      res.setHeader('Content-Type', 'application/octet-stream')
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${bundle.projectName}.pbix"`,
+      )
+      res.end(pbixBuffer)
+      return
+    }
+
+    if (
+      requestedFormat === 'zip' ||
+      requestedFormat === 'pbip' ||
+      requestedFormat === 'pbi' ||
+      requestedFormat === 'pbir'
+    ) {
+      const zipBuffer = this.dashboardService.buildZipBuffer(
+        bundle,
+        requestedFormat,
+      )
+      const archiveSuffix =
+        requestedFormat === 'zip' ? 'zip' : `${requestedFormat}.zip`
       res.setHeader('Content-Type', 'application/zip')
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${bundle.projectName}.zip"`,
+        `attachment; filename="${bundle.projectName}.${archiveSuffix}"`,
       )
       res.end(zipBuffer)
       return

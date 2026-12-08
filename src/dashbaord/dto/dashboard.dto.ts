@@ -20,6 +20,17 @@ export const DASHBOARD_PAGE_VALUES = [
 
 export type DashboardPageName = (typeof DASHBOARD_PAGE_VALUES)[number]
 
+export const EXPORT_FORMAT_VALUES = [
+  'json',
+  'zip',
+  'pbi',
+  'pbir',
+  'pbip',
+  'pbix',
+] as const
+
+export type ExportArtifactFormat = (typeof EXPORT_FORMAT_VALUES)[number]
+
 function TransformBoolean(): PropertyDecorator {
   return Transform(({ value }: { value: unknown }) => {
     if (typeof value === 'boolean') return value
@@ -29,6 +40,15 @@ function TransformBoolean(): PropertyDecorator {
       if (normalized === 'false' || normalized === '0') return false
     }
     return value
+  })
+}
+
+function TransformArtifactFormat(): PropertyDecorator {
+  return Transform(({ value }: { value: unknown }) => {
+    if (typeof value !== 'string') return value
+    const normalized = value.trim().toLowerCase().replace(/^\./, '')
+    if (normalized === 'powerbi') return 'pbix'
+    return normalized
   })
 }
 
@@ -71,8 +91,19 @@ export class DashboardQueryDto {
 
 export class ExportDashboardPbipDto {
   @IsOptional()
-  @IsIn(['json', 'zip'])
-  format?: 'json' | 'zip'
+  @TransformArtifactFormat()
+  @IsIn(EXPORT_FORMAT_VALUES)
+  format?: ExportArtifactFormat
+
+  @IsOptional()
+  @TransformArtifactFormat()
+  @IsIn(EXPORT_FORMAT_VALUES)
+  artifactFormat?: ExportArtifactFormat
+
+  @IsOptional()
+  @TransformArtifactFormat()
+  @IsIn(EXPORT_FORMAT_VALUES)
+  target?: ExportArtifactFormat
 
   @IsOptional()
   @IsString()
