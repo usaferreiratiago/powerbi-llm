@@ -5,7 +5,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common'
-import * as crypto from 'node:crypto'
+import * as argon2 from 'argon2'
 import { AuditService } from '../audit/audit.service'
 import { Prisma, Role } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
@@ -97,27 +97,18 @@ export class UserService {
     private readonly audit: AuditService,
   ) {}
 
-  private hashPassword(plainPassword: string): string {
-    const salt = crypto.randomBytes(16).toString('hex')
-    const derivedKey = crypto.scryptSync(plainPassword, salt, 64).toString('hex')
-    return `scrypt:${salt}:${derivedKey}`
+  private async hashPassword(plainPassword: string): Promise<string> {
+    return argon2.hash(plainPassword)
   }
 
-  private verifyPassword(plainPassword: string, storedHash: string): boolean {
-    if (!storedHash.startsWith('scrypt:')) {
+  private async verifyPassword(
+    plainPassword: string,
+    storedHash: string,
+  ): Promise<boolean> {
+    if (!storedHash.startsWith('$argon2')) {
       return false
     }
-    const parts = storedHash.split(':')
-    if (parts.length !== 3) {
-      return false
-    }
-    const [, salt, originalKeyHex] = parts
-    const derivedKey = crypto.scryptSync(plainPassword, salt, 64)
-    const originalKey = Buffer.from(originalKeyHex, 'hex')
-    if (derivedKey.length !== originalKey.length) {
-      return false
-    }
-    return crypto.timingSafeEqual(derivedKey, originalKey)
+    return argon2.verify(storedHash, plainPassword)
   }
 
   private normalizeAvatarUrl(
@@ -172,7 +163,7 @@ export class UserService {
     user: UserWithMemberships,
     actorId: string,
     action: string,
-    metadata?: Record<string, unknown>,
+    metadata?: Prisma.InputJsonValue | null,
   ): Promise<void> {
     const primaryOrgId = user.memberships[0]?.organizationId
     if (!primaryOrgId) return
@@ -291,7 +282,9 @@ export class UserService {
     }
 
     const avatarUrl = this.normalizeAvatarUrl(dto.avatarUrl) ?? null
-    const passwordHash = dto.password ? this.hashPassword(dto.password) : null
+    const passwordHash = dto.password
+      ? await this.hashPassword(dto.password)
+      : null
 
     const created: UserWithMemberships = await this.prisma.user.create({
       data: {
@@ -503,13 +496,16 @@ export class UserService {
     }
 
     if (user.passwordHash && dto.currentPassword) {
-      const valid = this.verifyPassword(dto.currentPassword, user.passwordHash)
+      const valid = await this.verifyPassword(
+        dto.currentPassword,
+        user.passwordHash,
+      )
       if (!valid) {
         throw new UnauthorizedException('Current password is incorrect.')
       }
     }
 
-    const nextHash = this.hashPassword(dto.newPassword)
+    const nextHash = await this.hashPassword(dto.newPassword)
 
     await this.prisma.user.update({
       where: { id: userId },
