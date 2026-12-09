@@ -257,7 +257,11 @@ model User {
   id           String   @id @default(uuid(7))
   email        String   @unique
   name         String
+  avatarUrl    String?
+  jobTitle     String?
+  phone        String?
   passwordHash String?
+  isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
