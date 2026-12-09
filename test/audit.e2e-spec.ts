@@ -11,10 +11,17 @@ import { cleanDb } from './utils/db'
 import { bearer, registerUser } from './utils/auth'
 import { TestContext, closeTestApp, createTestApp } from './utils/app'
 
+type AuditActor = {
+  id: string
+  name: string
+  email: string
+}
+
 type AuditLogItem = {
   id: string
   organizationId: string
   actorId?: string | null
+  actor?: AuditActor | null
   action: string
   entity: string
   entityId?: string | null
@@ -57,6 +64,7 @@ describe('Audit logs (e2e)', () => {
     expect(body.items).toEqual([])
     expect(body.total).toBe(0)
     expect(body.page).toBe(1)
+    expect(body.limit).toBeGreaterThan(0)
     expect(body.totalPages).toBe(1)
   })
 
@@ -69,10 +77,14 @@ describe('Audit logs (e2e)', () => {
       .send({ name: 'Audited Model' })
       .expect(201)
 
-    const modelId = modelRes.body.id as string
+    const { id: modelId } = modelRes.body as { id: string }
+    expect(typeof modelId).toBe('string')
 
     const entries = await ctx.prisma.auditLog.findMany({
-      where: { organizationId: user.organizationId, entityId: modelId },
+      where: {
+        organizationId: user.organizationId,
+        entityId: modelId,
+      },
     })
     expect(entries.length).toBeGreaterThanOrEqual(1)
     expect(entries[0]).toHaveProperty('action')
@@ -85,6 +97,8 @@ describe('Audit logs (e2e)', () => {
       .expect(200)
 
     const body = res.body as PaginatedAuditResponse
+    expect(body.page).toBe(1)
+    expect(body.limit).toBe(10)
     expect(body.items.length).toBeGreaterThanOrEqual(1)
     expect(body.items.some((entry) => entry.entityId === modelId)).toBe(true)
     expect(body.total).toBeGreaterThanOrEqual(1)
