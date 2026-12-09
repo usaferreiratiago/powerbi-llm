@@ -182,6 +182,9 @@ export class AuthService {
         id: true,
         email: true,
         name: true,
+        avatarUrl: true,
+        jobTitle: true,
+        phone: true,
         memberships: {
           select: {
             role: true,
