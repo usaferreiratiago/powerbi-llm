@@ -61,27 +61,25 @@ describe('Users & Profile (e2e)', () => {
   })
 
   it('GET /api/v1/users/me returns the authenticated user profile without exposing passwordHash', async () => {
-    const registered = await registerUser(ctx.app, {
+    const user = await registerUser(ctx.app, {
       email: 'owner@test.com',
       name: 'Owner User',
     })
 
     const res = await request(ctx.app.getHttpServer())
       .get('/api/v1/users/me')
-      .set(bearer(registered.accessToken))
+      .set(bearer(user.accessToken))
       .expect(200)
 
     const body = res.body as SafeUserResponse & { passwordHash?: string }
-    expect(body.id).toBe(registered.user.id)
+    expect(body.id).toBe(user.user.id)
     expect(body.email).toBe('owner@test.com')
     expect(body.name).toBe('Owner User')
     expect(body.isActive).toBe(true)
     expect(body.hasPassword).toBe(true)
     expect(body.passwordHash).toBeUndefined()
     expect(
-      body.memberships.some(
-        (m) => m.organizationId === registered.organizationId,
-      ),
+      body.memberships.some((m) => m.organizationId === user.organizationId),
     ).toBe(true)
   })
 
@@ -149,14 +147,14 @@ describe('Users & Profile (e2e)', () => {
   })
 
   it('PATCH /api/v1/users/me updates profile fields and uploads/removes a profile photo', async () => {
-    const registered = await registerUser(ctx.app, {
+    const user = await registerUser(ctx.app, {
       email: 'profile@test.com',
       name: 'Initial Name',
     })
 
     const patchRes = await request(ctx.app.getHttpServer())
       .patch('/api/v1/users/me')
-      .set(bearer(registered.accessToken))
+      .set(bearer(user.accessToken))
       .send({
         name: 'Updated Name',
         jobTitle: 'Data Tech Lead',
@@ -172,7 +170,7 @@ describe('Users & Profile (e2e)', () => {
     const pngBuffer = Buffer.from(TINY_PNG_BASE64, 'base64')
     const uploadRes = await request(ctx.app.getHttpServer())
       .post('/api/v1/users/me/avatar/upload')
-      .set(bearer(registered.accessToken))
+      .set(bearer(user.accessToken))
       .attach('file', pngBuffer, {
         filename: 'avatar.png',
         contentType: 'image/png',
@@ -184,7 +182,7 @@ describe('Users & Profile (e2e)', () => {
 
     const deleteRes = await request(ctx.app.getHttpServer())
       .delete('/api/v1/users/me/avatar')
-      .set(bearer(registered.accessToken))
+      .set(bearer(user.accessToken))
       .expect(200)
 
     const afterDelete = deleteRes.body as SafeUserResponse
@@ -192,20 +190,29 @@ describe('Users & Profile (e2e)', () => {
   })
 
   it('PATCH /api/v1/users/:userId/password updates password and allows login with new credentials', async () => {
-    const initialPassword = 'InitialPassword123!'
     const nextPassword = 'UpdatedPassword456!'
 
-    const registered = await registerUser(ctx.app, {
+    const user = await registerUser(ctx.app, {
       email: 'cred@test.com',
       name: 'Credential User',
-      password: initialPassword,
     })
 
+    const currentPassword =
+      (user as { password?: string }).password ?? 'Password123!'
+
     await request(ctx.app.getHttpServer())
-      .patch(`/api/v1/users/${registered.user.id}/password`)
-      .set(bearer(registered.accessToken))
+      .post('/api/v1/auth/login')
       .send({
-        currentPassword: initialPassword,
+        email: user.user.email,
+        password: currentPassword,
+      })
+      .expect(201)
+
+    await request(ctx.app.getHttpServer())
+      .patch(`/api/v1/users/${user.user.id}/password`)
+      .set(bearer(user.accessToken))
+      .send({
+        currentPassword,
         newPassword: nextPassword,
       })
       .expect(200)
@@ -213,7 +220,7 @@ describe('Users & Profile (e2e)', () => {
     await request(ctx.app.getHttpServer())
       .post('/api/v1/auth/login')
       .send({
-        email: 'cred@test.com',
+        email: user.user.email,
         password: nextPassword,
       })
       .expect(201)
