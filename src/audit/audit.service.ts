@@ -13,7 +13,7 @@ export interface AuditEntry {
 }
 
 const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 @Injectable()
 export class AuditService {
@@ -21,20 +21,56 @@ export class AuditService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  private normalizeUuid(value?: string | null): string | null {
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    return UUID_REGEX.test(trimmed) ? trimmed : null
+  }
+
+  private parseTimestamp(value: string, fieldName: 'from' | 'to'): Date {
+    const parsed = new Date(value.trim())
+    if (Number.isNaN(parsed.getTime())) {
+      throw new BadRequestException(`Invalid "${fieldName}" timestamp.`)
+    }
+    return parsed
+  }
+
   async record(entry: AuditEntry) {
     try {
-      const normalizedActorId =
-        entry.actorId && UUID_REGEX.test(entry.actorId.trim())
-          ? entry.actorId.trim()
-          : null
+      const organizationId = entry.organizationId?.trim()
+      if (!organizationId || !UUID_REGEX.test(organizationId)) {
+        this.logger.warn(
+          `Skipped audit log (${entry.action} on ${entry.entity}): invalid or missing organizationId.`,
+        )
+        return null
+      }
+
+      const action = entry.action?.trim()
+      const entity = entry.entity?.trim()
+      if (!action || !entity) {
+        this.logger.warn('Skipped audit log: missing action or entity.')
+        return null
+      }
+
+      let resolvedActorId = this.normalizeUuid(entry.actorId)
+      if (resolvedActorId) {
+        const actorExists = await this.prisma.user.findUnique({
+          where: { id: resolvedActorId },
+          select: { id: true },
+        })
+        if (!actorExists) {
+          resolvedActorId = null
+        }
+      }
 
       const data: Prisma.AuditLogCreateInput = {
-        organization: { connect: { id: entry.organizationId } },
-        ...(normalizedActorId
-          ? { actor: { connect: { id: normalizedActorId } } }
+        organization: { connect: { id: organizationId } },
+        ...(resolvedActorId
+          ? { actor: { connect: { id: resolvedActorId } } }
           : {}),
-        action: entry.action.trim(),
-        entity: entry.entity.trim(),
+        action,
+        entity,
         entityId: entry.entityId?.trim() || null,
         ...(entry.metadata !== undefined && entry.metadata !== null
           ? { metadata: entry.metadata }
@@ -52,33 +88,50 @@ export class AuditService {
     }
   }
 
-  async list(organizationId: string, query: AuditQueryDto) {
-    const page = Math.max(1, Number(query.page) || 1)
-    const limit = Math.min(100, Math.max(1, Number(query.limit) || 25))
+  async list(
+    organizationId: string,
+    query: AuditQueryDto = {} as AuditQueryDto,
+  ) {
+    const normalizedOrgId = organizationId.trim()
+    if (!UUID_REGEX.test(normalizedOrgId)) {
+      throw new BadRequestException('Invalid organization ID.')
+    }
+
+    const page = Math.max(1, Number(query?.page) || 1)
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 25))
 
     const createdAtFilter: Prisma.DateTimeFilter = {}
-    if (query.from) {
-      const parsedFrom = new Date(query.from)
-      if (Number.isNaN(parsedFrom.getTime())) {
-        throw new BadRequestException('Invalid "from" timestamp.')
-      }
-      createdAtFilter.gte = parsedFrom
+    if (query?.from?.trim()) {
+      createdAtFilter.gte = this.parseTimestamp(query.from, 'from')
     }
-    if (query.to) {
-      const parsedTo = new Date(query.to)
-      if (Number.isNaN(parsedTo.getTime())) {
-        throw new BadRequestException('Invalid "to" timestamp.')
-      }
-      createdAtFilter.lte = parsedTo
+    if (query?.to?.trim()) {
+      createdAtFilter.lte = this.parseTimestamp(query.to, 'to')
+    }
+
+    if (
+      createdAtFilter.gte &&
+      createdAtFilter.lte &&
+      createdAtFilter.gte > createdAtFilter.lte
+    ) {
+      throw new BadRequestException(
+        '"from" timestamp must not be later than "to" timestamp.',
+      )
+    }
+
+    const normalizedActorFilter = query?.actorId?.trim()
+    if (normalizedActorFilter && !UUID_REGEX.test(normalizedActorFilter)) {
+      throw new BadRequestException('Invalid "actorId" filter.')
     }
 
     const where: Prisma.AuditLogWhereInput = {
-      organizationId,
-      ...(query.action?.trim() ? { action: query.action.trim() } : {}),
-      ...(query.entity?.trim() ? { entity: query.entity.trim() } : {}),
-      ...(query.entityId?.trim() ? { entityId: query.entityId.trim() } : {}),
-      ...(query.actorId?.trim() ? { actorId: query.actorId.trim() } : {}),
-      ...(query.from || query.to ? { createdAt: createdAtFilter } : {}),
+      organizationId: normalizedOrgId,
+      ...(query?.action?.trim() ? { action: query.action.trim() } : {}),
+      ...(query?.entity?.trim() ? { entity: query.entity.trim() } : {}),
+      ...(query?.entityId?.trim() ? { entityId: query.entityId.trim() } : {}),
+      ...(normalizedActorFilter ? { actorId: normalizedActorFilter } : {}),
+      ...(createdAtFilter.gte || createdAtFilter.lte
+        ? { createdAt: createdAtFilter }
+        : {}),
     }
 
     const [items, total] = await this.prisma.$transaction([
