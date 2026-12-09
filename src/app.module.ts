@@ -25,6 +25,7 @@ import { MicrosoftAuthModule } from './auth/microsoft/microsoft-auth.module'
 import { OktaModule } from './okta/okta.module'
 import { VpnModule } from './vpn/vpn.module'
 import { AppRegistrationModule } from './appregistration/appregistration.module'
+import { UserModule } from './user/user.module'
 
 @Module({
   imports: [
@@ -74,6 +75,7 @@ import { AppRegistrationModule } from './appregistration/appregistration.module'
     OktaModule,
     VpnModule,
     AppRegistrationModule,
+    UserModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
