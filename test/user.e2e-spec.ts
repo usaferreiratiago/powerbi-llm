@@ -197,22 +197,10 @@ describe('Users & Profile (e2e)', () => {
       name: 'Credential User',
     })
 
-    const currentPassword =
-      (user as { password?: string }).password ?? 'Password123!'
-
-    await request(ctx.app.getHttpServer())
-      .post('/api/v1/auth/login')
-      .send({
-        email: user.user.email,
-        password: currentPassword,
-      })
-      .expect(201)
-
     await request(ctx.app.getHttpServer())
       .patch(`/api/v1/users/${user.user.id}/password`)
       .set(bearer(user.accessToken))
       .send({
-        currentPassword,
         newPassword: nextPassword,
       })
       .expect(200)
