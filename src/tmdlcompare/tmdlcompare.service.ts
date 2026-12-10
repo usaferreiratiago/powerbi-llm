@@ -282,7 +282,9 @@ export class TmdlCompareService {
     }
 
     if (!origDesc && enrDesc) {
-      highlights.push(`Added business/technical description: "${this.truncate(enrDesc, 140)}".`);
+      highlights.push(
+        `Added business/technical description: "${this.truncate(enrDesc, 140)}".`,
+      );
     } else if (origDesc && enrDesc && origDesc !== enrDesc) {
       highlights.push(
         `Refined description (${origDesc.length} -> ${enrDesc.length} chars).`,
@@ -325,6 +327,43 @@ export class TmdlCompareService {
       updatedProperties,
       matchedGlossaryTerms,
       highlights,
+    };
+  }
+
+  private splitMeasureHeader(rawHeaderRest: string): {
+    name: string;
+    initialExpression: string | null;
+  } {
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+
+    for (let i = 0; i < rawHeaderRest.length; i += 1) {
+      const ch = rawHeaderRest[i];
+      if (ch === "'" && !inDoubleQuote) {
+        if (rawHeaderRest[i + 1] === "'") {
+          i += 1;
+        } else {
+          inSingleQuote = !inSingleQuote;
+        }
+      } else if (ch === '"' && !inSingleQuote) {
+        if (rawHeaderRest[i + 1] === '"') {
+          i += 1;
+        } else {
+          inDoubleQuote = !inDoubleQuote;
+        }
+      } else if (ch === '=' && !inSingleQuote && !inDoubleQuote) {
+        const namePart = rawHeaderRest.slice(0, i).trim();
+        const exprPart = rawHeaderRest.slice(i + 1).trim();
+        return {
+          name: this.unquoteIdentifier(namePart),
+          initialExpression: exprPart || null,
+        };
+      }
+    }
+
+    return {
+      name: this.unquoteIdentifier(rawHeaderRest.trim()),
+      initialExpression: null,
     };
   }
 
@@ -398,11 +437,11 @@ export class TmdlCompareService {
       const headerMatch = trimmed.match(headerMatchRegex);
       if (headerMatch) {
         const rawKind = headerMatch[1].toLowerCase();
-        const rawName = this.unquoteIdentifier(headerMatch[2].trim());
         const kind = this.mapKind(rawKind);
 
         if (kind === 'table') {
           finalizeCurrent(i);
+          const rawName = this.unquoteIdentifier(headerMatch[2].trim());
           currentTable = rawName;
           current = {
             kind: 'table',
@@ -432,9 +471,24 @@ export class TmdlCompareService {
               ? currentTable
               : undefined;
 
+          let objName: string;
+          const initialExprLines: string[] = [];
+          let startedInExpression = false;
+
+          if (kind === 'measure') {
+            const parsedMeasure = this.splitMeasureHeader(headerMatch[2]);
+            objName = parsedMeasure.name;
+            if (parsedMeasure.initialExpression) {
+              initialExprLines.push(parsedMeasure.initialExpression);
+              startedInExpression = true;
+            }
+          } else {
+            objName = this.unquoteIdentifier(headerMatch[2].trim());
+          }
+
           current = {
             kind,
-            name: rawName,
+            name: objName,
             ...(parentTable ? { parentTable } : {}),
             indent,
             startLine: i,
@@ -442,8 +496,8 @@ export class TmdlCompareService {
               pendingDocComments.length > 0
                 ? pendingDocComments.join(' ').trim()
                 : null,
-            expressionLines: [],
-            inExpression: false,
+            expressionLines: initialExprLines,
+            inExpression: startedInExpression,
             annotations: {},
             properties: {},
           };
@@ -461,6 +515,7 @@ export class TmdlCompareService {
 
         const descMatch = trimmed.match(/^description\s*[:=]\s*(.+)$/i);
         if (descMatch) {
+          current.inExpression = false;
           const parsedDesc = this.unquoteString(descMatch[1].trim());
           current.description = current.description
             ? `${current.description} ${parsedDesc}`.trim()
@@ -468,35 +523,41 @@ export class TmdlCompareService {
           continue;
         }
 
-        const annotationMatch = trimmed.match(/^annotation\s+([^=\s]+)\s*=\s*(.+)$/i);
+        const annotationMatch = trimmed.match(
+          /^annotation\s+([^=\s]+)\s*=\s*(.+)$/i,
+        );
         if (annotationMatch) {
+          current.inExpression = false;
           current.annotations[this.unquoteIdentifier(annotationMatch[1])] =
             this.unquoteString(annotationMatch[2].trim());
           continue;
         }
 
-        const exprInlineMatch = trimmed.match(/^(?:expression|source)\s*=\s*(.+)$/i);
+        const exprInlineMatch = trimmed.match(
+          /^(?:expression|source)\s*=\s*(.+)$/i,
+        );
         if (exprInlineMatch) {
           current.inExpression = true;
-          current.expressionLines.push(exprInlineMatch[1].trim());
+          current.expressionLines = [exprInlineMatch[1].trim()];
           continue;
         }
 
         if (/^(?:expression|source)\s*$/i.test(trimmed)) {
           current.inExpression = true;
+          current.expressionLines = [];
+          continue;
+        }
+
+        const propMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\s*[:=]\s*(.+)$/);
+        if (propMatch && !current.inExpression) {
+          current.properties[propMatch[1]] = this.unquoteString(
+            propMatch[2].trim(),
+          );
           continue;
         }
 
         if (current.inExpression) {
           current.expressionLines.push(trimmed);
-          continue;
-        }
-
-        const propMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\s*[:=]\s*(.+)$/);
-        if (propMatch) {
-          current.properties[propMatch[1]] = this.unquoteString(
-            propMatch[2].trim(),
-          );
         }
       } else {
         pendingDocComments = [];
