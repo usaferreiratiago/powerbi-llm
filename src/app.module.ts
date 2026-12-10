@@ -27,6 +27,7 @@ import { VpnModule } from './vpn/vpn.module'
 import { AppRegistrationModule } from './appregistration/appregistration.module'
 import { UserModule } from './user/user.module'
 import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
+import { ReportModule } from './report/report.module'
 
 @Module({
   imports: [
@@ -78,6 +79,7 @@ import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
     AppRegistrationModule,
     UserModule,
     TmdlCompareModule,
+    ReportModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
