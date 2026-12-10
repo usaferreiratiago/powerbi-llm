@@ -9,7 +9,7 @@ import { TmdlCompareModule } from '../src/tmdlcompare/tmdlcompare.module';
 
 describe('TmdlCompareController (e2e)', () => {
   let app: INestApplication;
-  let basePath = '/api/v1/tmdl-compare';
+  const basePath = '/api/v1/tmdl-compare';
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -40,21 +40,21 @@ describe('TmdlCompareController (e2e)', () => {
 
   it('compares original vs. AI-enriched TMDL files and detects description, annotation, and glossary improvements', async () => {
     const originalTmdl = [
-      'table Sales',
-      '\tcolumn Revenue',
+      'table FactOrders',
+      '\tcolumn OrderAmount',
       '\t\tdataType: double',
-      '\tmeasure Total Revenue = SUM(Sales[Revenue])',
+      '\tmeasure OrderSum = SUM(FactOrders[OrderAmount])',
       '\t\tformatString: #,0.00',
     ].join('\n');
 
     const enrichedTmdl = [
-      'table Sales',
+      'table FactOrders',
       '\tdescription: "Fact table containing completed customer sales transactions and net revenue."',
       '\tannotation GovernanceTier = "Certified"',
-      '\tcolumn Revenue',
+      '\tcolumn OrderAmount',
       '\t\tdataType: double',
-      '\t\tdescription: "Gross transaction revenue in reporting currency before discounts."',
-      '\tmeasure Total Revenue = SUM(Sales[Revenue])',
+      '\t\tdescription: "Gross transaction amount in reporting currency before discounts."',
+      '\tmeasure OrderSum = SUM(FactOrders[OrderAmount])',
       '\t\tdescription: "Total recognized Net Revenue across active orders."',
       '\t\tformatString: #,0.00',
       '\t\tannotation GlossaryTerm = "Net Revenue"',
@@ -66,13 +66,13 @@ describe('TmdlCompareController (e2e)', () => {
       includeUnchanged: false,
       originalFiles: [
         {
-          fileName: 'tables/Sales.tmdl',
+          fileName: 'tables/FactOrders.tmdl',
           content: originalTmdl,
         },
       ],
       enrichedFiles: [
         {
-          fileName: 'tables/Sales.tmdl',
+          fileName: 'tables/FactOrders.tmdl',
           content: enrichedTmdl,
         },
       ],
@@ -81,7 +81,7 @@ describe('TmdlCompareController (e2e)', () => {
           id: 'term-net-revenue',
           term: 'Net Revenue',
           definition: 'Total revenue after returns, allowances, and discounts.',
-          synonyms: ['Total Revenue', 'Net Sales'],
+          synonyms: ['Net Sales'],
         },
         {
           id: 'term-churn',
@@ -131,7 +131,7 @@ describe('TmdlCompareController (e2e)', () => {
 
     expect(response.body.files).toHaveLength(1);
     const fileResult = response.body.files[0];
-    expect(fileResult.fileName).toBe('tables/Sales.tmdl');
+    expect(fileResult.fileName).toBe('tables/FactOrders.tmdl');
     expect(fileResult.status).toBe('compared');
     expect(fileResult.summary).toMatchObject({
       totalObjects: 3,
@@ -140,13 +140,13 @@ describe('TmdlCompareController (e2e)', () => {
       glossaryTermsMatched: 1,
       glossaryTermsNewlyCovered: 1,
     });
-    expect(fileResult.unifiedDiff).toContain('--- tables/Sales.tmdl');
-    expect(fileResult.unifiedDiff).toContain('+++ tables/Sales.tmdl');
+    expect(fileResult.unifiedDiff).toContain('--- tables/FactOrders.tmdl');
+    expect(fileResult.unifiedDiff).toContain('+++ tables/FactOrders.tmdl');
     expect(fileResult.unifiedDiff).toContain('+ \tdescription:');
 
     const measureImprovement = fileResult.objects.find(
       (obj: { kind: string; name: string }) =>
-        obj.kind === 'measure' && obj.name === 'Total Revenue',
+        obj.kind === 'measure' && obj.name === 'OrderSum',
     );
     expect(measureImprovement).toBeDefined();
     expect(measureImprovement).toMatchObject({
