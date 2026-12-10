@@ -289,7 +289,7 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
       orderBy: { createdAt: 'asc' },
     })
 
-    const actions = auditLogs.map((entry) => entry.action)
+    const actions = auditLogs.map((entry: { action: string }) => entry.action)
     expect(actions).toEqual([
       'tmdl.create',
       'tmdl.enrich',

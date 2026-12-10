@@ -26,6 +26,7 @@ import { OktaModule } from './okta/okta.module'
 import { VpnModule } from './vpn/vpn.module'
 import { AppRegistrationModule } from './appregistration/appregistration.module'
 import { UserModule } from './user/user.module'
+import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
 
 @Module({
   imports: [
@@ -76,6 +77,7 @@ import { UserModule } from './user/user.module'
     VpnModule,
     AppRegistrationModule,
     UserModule,
+    TmdlCompareModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
