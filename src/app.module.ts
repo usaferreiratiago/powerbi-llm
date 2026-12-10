@@ -28,6 +28,7 @@ import { AppRegistrationModule } from './appregistration/appregistration.module'
 import { UserModule } from './user/user.module'
 import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
 import { ReportModule } from './report/report.module'
+import { ReportViewerModule } from './reportviewer/reportviewer.module'
 
 @Module({
   imports: [
@@ -80,6 +81,7 @@ import { ReportModule } from './report/report.module'
     UserModule,
     TmdlCompareModule,
     ReportModule,
+    ReportViewerModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
