@@ -2,10 +2,12 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Post,
   Query,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   ConvertPbirToLayoutDto,
@@ -17,25 +19,34 @@ import { PbirService } from './pbir.service';
 
 @Controller('pbir')
 export class PbirController {
-  private latestLayout: ReportLayoutJson | null = null;
+  /**
+   * Latest converted layout, keyed by organization ID so requests from one
+   * tenant can never observe another tenant's report layout.
+   */
+  private readonly latestLayoutByOrg = new Map<string, ReportLayoutJson>();
 
   constructor(private readonly pbirService: PbirService) {}
 
   @Get('health')
-  health() {
+  health(@Headers('x-org-id') orgId?: string) {
+    const trimmed = orgId?.trim();
     return {
       status: 'ok',
       module: 'pbir',
-      hasCachedLayout: Boolean(this.latestLayout),
+      hasCachedLayout: trimmed ? this.latestLayoutByOrg.has(trimmed) : false,
       timestamp: new Date().toISOString(),
     };
   }
 
   @Post('convert')
   @HttpCode(HttpStatus.OK)
-  async convert(@Body() dto: ConvertPbirToLayoutDto): Promise<ReportLayoutJson> {
+  async convert(
+    @Body() dto: ConvertPbirToLayoutDto,
+    @Headers('x-org-id') orgId?: string,
+  ): Promise<ReportLayoutJson> {
+    const key = this.resolveOrgKey(orgId);
     const layout = await this.pbirService.convertToReportLayout(dto);
-    this.latestLayout = layout;
+    this.latestLayoutByOrg.set(key, layout);
     return layout;
   }
 
@@ -46,15 +57,24 @@ export class PbirController {
   }
 
   @Get('layout')
-  getLatestLayout(@Query() filter: LayoutQueryFilterDto) {
-    if (!this.latestLayout) {
+  getLatestLayout(
+    @Query() filter: LayoutQueryFilterDto,
+    @Headers('x-org-id') orgId?: string,
+  ) {
+    const key = this.resolveOrgKey(orgId);
+    const cached = this.latestLayoutByOrg.get(key);
+
+    if (!cached) {
       return {
         available: false,
         message: 'No report-layout.json has been converted yet. POST /pbir/convert first.',
       };
     }
 
-    let pages = this.latestLayout.pages;
+    // Deep-clone so callers can never mutate the cached layout.
+    const snapshot = JSON.parse(JSON.stringify(cached)) as ReportLayoutJson;
+
+    let pages = snapshot.pages;
     if (filter.pageName) {
       const needle = filter.pageName.toLowerCase();
       pages = pages.filter(
@@ -70,9 +90,17 @@ export class PbirController {
     return {
       available: true,
       layout: {
-        ...this.latestLayout,
+        ...snapshot,
         pages,
       },
     };
+  }
+
+  private resolveOrgKey(orgId?: string): string {
+    const trimmed = orgId?.trim();
+    if (!trimmed) {
+      throw new UnauthorizedException('Missing x-org-id header.');
+    }
+    return trimmed;
   }
 }
