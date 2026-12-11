@@ -2,13 +2,23 @@ import {
   Body,
   Controller,
   Get,
-  Headers,
   HttpCode,
   HttpStatus,
+  Param,
+  ParseUUIDPipe,
   Post,
   Query,
-  UnauthorizedException,
+  UseGuards,
 } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  AuthUser,
+  CurrentUser,
+} from '../common/decorators/current-user.decorator';
+import { Roles } from '../common/decorators/roles.decorator';
+import { OrgAccessGuard } from '../common/guards/org-access.guard';
+import { AuditService } from '../audit/audit.service';
+import { Role } from '../generated/prisma/enums';
 import {
   ConvertPbirToLayoutDto,
   LayoutQueryFilterDto,
@@ -17,61 +27,108 @@ import {
 } from './dto/pbir.dto';
 import { PbirService } from './pbir.service';
 
-@Controller('pbir')
+@ApiTags('pbir')
+@ApiBearerAuth()
+@Controller('organizations/:orgId/pbir')
+@UseGuards(OrgAccessGuard)
 export class PbirController {
   /**
-   * Latest converted layout, keyed by organization ID so requests from one
-   * tenant can never observe another tenant's report layout.
+   * Most recent converted layout, keyed by organization ID so one tenant's
+   * report can never be observed by another tenant.
    */
   private readonly latestLayoutByOrg = new Map<string, ReportLayoutJson>();
 
-  constructor(private readonly pbirService: PbirService) {}
+  constructor(
+    private readonly pbirService: PbirService,
+    private readonly audit: AuditService,
+  ) {}
 
   @Get('health')
-  health(@Headers('x-org-id') orgId?: string) {
-    const trimmed = orgId?.trim();
+  @Roles(Role.VIEWER)
+  @ApiOperation({
+    summary: 'PBIR module health and per-organization cache status',
+  })
+  health(@Param('orgId', ParseUUIDPipe) orgId: string) {
     return {
       status: 'ok',
       module: 'pbir',
-      hasCachedLayout: trimmed ? this.latestLayoutByOrg.has(trimmed) : false,
+      organizationId: orgId,
+      hasCachedLayout: this.latestLayoutByOrg.has(orgId),
       timestamp: new Date().toISOString(),
     };
   }
 
   @Post('convert')
+  @Roles(Role.EDITOR)
   @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Convert PBIR + TMDL sources into report-layout.json and cache it per organization',
+  })
   async convert(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @CurrentUser() user: AuthUser,
     @Body() dto: ConvertPbirToLayoutDto,
-    @Headers('x-org-id') orgId?: string,
   ): Promise<ReportLayoutJson> {
-    const key = this.resolveOrgKey(orgId);
     const layout = await this.pbirService.convertToReportLayout(dto);
-    this.latestLayoutByOrg.set(key, layout);
+    this.latestLayoutByOrg.set(orgId, layout);
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId: user.sub,
+      action: 'pbir.convert',
+      entity: 'report_layout',
+      entityId: layout.report.id,
+      metadata: {
+        mode: dto.mode,
+        reportName: layout.report.name,
+        pageCount: layout.pages.length,
+        visualCount: layout.pages.reduce(
+          (sum, p) => sum + p.visuals.length,
+          0,
+        ),
+        hasSemanticModel: Boolean(layout.semanticModel),
+        diagnosticsCount: layout.diagnostics?.length ?? 0,
+      },
+    });
+
     return layout;
   }
 
   @Post('validate')
+  @Roles(Role.VIEWER)
   @HttpCode(HttpStatus.OK)
-  async validate(@Body() dto: ValidatePbirDto) {
+  @ApiOperation({
+    summary: 'Validate the PBIR + TMDL source without producing a layout',
+  })
+  async validate(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @Body() dto: ValidatePbirDto,
+  ) {
     return this.pbirService.validatePbirSource(dto);
   }
 
   @Get('layout')
+  @Roles(Role.VIEWER)
+  @ApiOperation({
+    summary:
+      'Return the most recently converted report-layout.json for the organization',
+  })
   getLatestLayout(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
     @Query() filter: LayoutQueryFilterDto,
-    @Headers('x-org-id') orgId?: string,
   ) {
-    const key = this.resolveOrgKey(orgId);
-    const cached = this.latestLayoutByOrg.get(key);
+    const cached = this.latestLayoutByOrg.get(orgId);
 
     if (!cached) {
       return {
         available: false,
-        message: 'No report-layout.json has been converted yet. POST /pbir/convert first.',
+        message:
+          'No report-layout.json has been converted yet for this organization. POST /convert first.',
       };
     }
 
-    // Deep-clone so callers can never mutate the cached layout.
+    // Deep clone so callers can never mutate the cached layout.
     const snapshot = JSON.parse(JSON.stringify(cached)) as ReportLayoutJson;
 
     let pages = snapshot.pages;
@@ -94,13 +151,5 @@ export class PbirController {
         pages,
       },
     };
-  }
-
-  private resolveOrgKey(orgId?: string): string {
-    const trimmed = orgId?.trim();
-    if (!trimmed) {
-      throw new UnauthorizedException('Missing x-org-id header.');
-    }
-    return trimmed;
   }
 }
