@@ -29,6 +29,7 @@ import { UserModule } from './user/user.module'
 import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
 import { ReportModule } from './report/report.module'
 import { ReportViewerModule } from './reportviewer/reportviewer.module'
+import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
 
 @Module({
   imports: [
@@ -82,6 +83,7 @@ import { ReportViewerModule } from './reportviewer/reportviewer.module'
     TmdlCompareModule,
     ReportModule,
     ReportViewerModule,
+    GoldenQuestionsModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
