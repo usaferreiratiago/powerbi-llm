@@ -23,6 +23,25 @@ Customer Analytics,Who are the top 10 customers by lifetime value?,Rank top 10 c
 Governance & TMDL,Which measures lack business definitions or descriptions?,List measures missing description or businessDefinition in the semantic model,FactSales,ALL,"governance,tmdl,quality",HIGH
 Operations & Trends,What is the monthly trend of active orders over the last 12 months?,Monthly order count time series across the trailing 12 months,FactOrders,OrderCount,"orders,trend,time-series",MEDIUM`;
 
+type GoldenQuestionRow = {
+  id: string;
+  organizationId: string;
+  semanticModelId: string | null;
+  category: string;
+  question: string;
+  expectedAnswerHint: string | null;
+  targetTables: unknown;
+  targetMeasures: unknown;
+  tags: unknown;
+  priority: string;
+  lastAiAnswer: string | null;
+  lastAiProvider: string | null;
+  lastAiEvaluatedAt: Date | null;
+  isActive: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
 @Injectable()
 export class GoldenQuestionsService {
   private readonly logger = new Logger(GoldenQuestionsService.name);
@@ -45,20 +64,22 @@ export class GoldenQuestionsService {
       );
     }
 
-    const rows = await this.prisma.goldenQuestion.findMany({
+    const rows = (await this.prisma.goldenQuestion.findMany({
       where: {
         organizationId,
         ...(query?.category ? { category: query.category } : {}),
         ...(query?.priority ? { priority: query.priority } : {}),
       },
       orderBy: [{ createdAt: 'asc' }],
-    });
+    })) as GoldenQuestionRow[];
 
-    const records = rows.map((row) => this.mapRow(row));
+    const records: GoldenQuestionRecord[] = rows.map((row: GoldenQuestionRow) =>
+      this.mapRow(row),
+    );
     const search = query?.search?.trim().toLowerCase();
     if (!search) return records;
 
-    return records.filter((item) =>
+    return records.filter((item: GoldenQuestionRecord) =>
       [
         item.question,
         item.category,
@@ -78,9 +99,9 @@ export class GoldenQuestionsService {
     id: string,
   ): Promise<GoldenQuestionRecord> {
     await this.ensureOrganizationExists(organizationId);
-    const row = await this.prisma.goldenQuestion.findFirst({
+    const row = (await this.prisma.goldenQuestion.findFirst({
       where: { id, organizationId },
-    });
+    })) as GoldenQuestionRow | null;
     if (!row) {
       throw new NotFoundException(`Golden question "${id}" was not found.`);
     }
@@ -114,7 +135,7 @@ export class GoldenQuestionsService {
       );
     }
 
-    const created = await this.prisma.goldenQuestion.create({
+    const created = (await this.prisma.goldenQuestion.create({
       data: {
         organizationId,
         semanticModelId: dto.semanticModelId ?? null,
@@ -127,7 +148,7 @@ export class GoldenQuestionsService {
         priority: dto.priority ?? 'MEDIUM',
         isActive: dto.isActive ?? true,
       },
-    });
+    })) as GoldenQuestionRow;
 
     await this.writeAuditLog(
       organizationId,
@@ -170,7 +191,7 @@ export class GoldenQuestionsService {
       }
     }
 
-    const updated = await this.prisma.goldenQuestion.update({
+    const updated = (await this.prisma.goldenQuestion.update({
       where: { id },
       data: {
         ...(dto.semanticModelId !== undefined
@@ -193,7 +214,7 @@ export class GoldenQuestionsService {
         ...(dto.priority !== undefined ? { priority: dto.priority } : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
       },
-    });
+    })) as GoldenQuestionRow;
 
     await this.writeAuditLog(
       organizationId,
@@ -256,7 +277,7 @@ export class GoldenQuestionsService {
     const questionRecord = await this.getById(organizationId, id);
 
     const [glossaryTerms, measures, tmdlDocs, activeAiConfig] =
-      await Promise.all([
+      (await Promise.all([
         this.prisma.glossaryTerm.findMany({ where: { organizationId } }),
         this.prisma.measure.findMany({
           where: {
@@ -275,20 +296,31 @@ export class GoldenQuestionsService {
           where: { organizationId, isActive: true },
           orderBy: { updatedAt: 'desc' },
         }),
-      ]);
+      ])) as [
+        { term: string; definition: string }[],
+        { name: string; expression: string }[],
+        { tableName: string | null; name: string }[],
+        { provider: string; model: string; keyHint: string | null; temperature: number } | null,
+      ];
 
     const contextSummary = [
       `Target Tables: ${questionRecord.targetTables.join(', ') || 'Any'}`,
       `Target Measures: ${questionRecord.targetMeasures.join(', ') || 'Any'}`,
       `Expected Answer Hint: ${questionRecord.expectedAnswerHint || 'None'}`,
       glossaryTerms.length > 0
-        ? `Glossary Terms: ${glossaryTerms.map((g) => `${g.term} (${g.definition})`).join('; ')}`
+        ? `Glossary Terms: ${glossaryTerms
+            .map((g: { term: string; definition: string }) => `${g.term} (${g.definition})`)
+            .join('; ')}`
         : null,
       measures.length > 0
-        ? `Semantic Measures: ${measures.map((m) => `${m.name} = ${m.expression}`).join(' | ')}`
+        ? `Semantic Measures: ${measures
+            .map((m: { name: string; expression: string }) => `${m.name} = ${m.expression}`)
+            .join(' | ')}`
         : null,
       tmdlDocs.length > 0
-        ? `TMDL Tables: ${tmdlDocs.map((d) => d.tableName || d.name).join(', ')}`
+        ? `TMDL Tables: ${tmdlDocs
+            .map((d: { tableName: string | null; name: string }) => d.tableName || d.name)
+            .join(', ')}`
         : null,
       dto.additionalContext ? `Extra Context: ${dto.additionalContext}` : null,
     ]
@@ -320,14 +352,14 @@ export class GoldenQuestionsService {
       answerText = this.buildHeuristicEvaluation(questionRecord, contextSummary);
     }
 
-    const updated = await this.prisma.goldenQuestion.update({
+    const updated = (await this.prisma.goldenQuestion.update({
       where: { id },
       data: {
         lastAiAnswer: answerText,
         lastAiProvider: providerLabel,
         lastAiEvaluatedAt: new Date(),
       },
-    });
+    })) as GoldenQuestionRow;
 
     await this.writeAuditLog(
       organizationId,
@@ -390,7 +422,9 @@ export class GoldenQuestionsService {
     contextSummary: string,
   ): string {
     const tablesText =
-      item.targetTables.length > 0 ? item.targetTables.join(', ') : 'semantic tables';
+      item.targetTables.length > 0
+        ? item.targetTables.join(', ')
+        : 'semantic tables';
     const measuresText =
       item.targetMeasures.length > 0
         ? item.targetMeasures.join(', ')
@@ -431,17 +465,17 @@ export class GoldenQuestionsService {
       const tags = this.splitPipeOrComma(row.tags);
       const priority = this.normalizePriority(row.priority);
 
-      const existing = await this.prisma.goldenQuestion.findUnique({
+      const existing = (await this.prisma.goldenQuestion.findUnique({
         where: {
           organizationId_question: {
             organizationId,
             question,
           },
         },
-      });
+      })) as GoldenQuestionRow | null;
 
       if (!existing) {
-        const created = await this.prisma.goldenQuestion.create({
+        const created = (await this.prisma.goldenQuestion.create({
           data: {
             organizationId,
             ...(semanticModelId ? { semanticModelId } : {}),
@@ -454,10 +488,10 @@ export class GoldenQuestionsService {
             priority,
             isActive: true,
           },
-        });
+        })) as GoldenQuestionRow;
         results.push(this.mapRow(created));
       } else if (overwriteExisting) {
-        const updated = await this.prisma.goldenQuestion.update({
+        const updated = (await this.prisma.goldenQuestion.update({
           where: { id: existing.id },
           data: {
             ...(semanticModelId !== undefined ? { semanticModelId } : {}),
@@ -468,7 +502,7 @@ export class GoldenQuestionsService {
             tags,
             priority,
           },
-        });
+        })) as GoldenQuestionRow;
         results.push(this.mapRow(updated));
       } else {
         results.push(this.mapRow(existing));
@@ -553,7 +587,12 @@ export class GoldenQuestionsService {
 
   private normalizePriority(raw?: string): GoldenQuestionPriorityValue {
     const upper = (raw ?? '').trim().toUpperCase();
-    if (upper === 'LOW' || upper === 'MEDIUM' || upper === 'HIGH' || upper === 'CRITICAL') {
+    if (
+      upper === 'LOW' ||
+      upper === 'MEDIUM' ||
+      upper === 'HIGH' ||
+      upper === 'CRITICAL'
+    ) {
       return upper;
     }
     return 'MEDIUM';
@@ -565,7 +604,9 @@ export class GoldenQuestionsService {
       select: { id: true },
     });
     if (!org) {
-      throw new NotFoundException(`Organization "${organizationId}" was not found.`);
+      throw new NotFoundException(
+        `Organization "${organizationId}" was not found.`,
+      );
     }
   }
 
@@ -588,24 +629,7 @@ export class GoldenQuestionsService {
     });
   }
 
-  private mapRow(row: {
-    id: string;
-    organizationId: string;
-    semanticModelId: string | null;
-    category: string;
-    question: string;
-    expectedAnswerHint: string | null;
-    targetTables: unknown;
-    targetMeasures: unknown;
-    tags: unknown;
-    priority: string;
-    lastAiAnswer: string | null;
-    lastAiProvider: string | null;
-    lastAiEvaluatedAt: Date | null;
-    isActive: boolean;
-    createdAt: Date;
-    updatedAt: Date;
-  }): GoldenQuestionRecord {
+  private mapRow(row: GoldenQuestionRow): GoldenQuestionRecord {
     return {
       id: row.id,
       organizationId: row.organizationId,
