@@ -30,6 +30,7 @@ import { TmdlCompareModule } from './tmdlcompare/tmdlcompare.module'
 import { ReportModule } from './report/report.module'
 import { ReportViewerModule } from './reportviewer/reportviewer.module'
 import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
+import { PbirModule } from './pbir/pbir.module'
 
 @Module({
   imports: [
@@ -83,7 +84,8 @@ import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
     TmdlCompareModule,
     ReportModule,
     ReportViewerModule,
-    GoldenQuestionsModule,
+    GoldenQuestionsModule, 
+    PbirModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
