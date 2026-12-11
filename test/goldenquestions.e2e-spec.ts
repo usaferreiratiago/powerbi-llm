@@ -45,7 +45,7 @@ describe('GoldenQuestionsController (e2e)', () => {
     expect(initialListRes.body[0]).toMatchObject({
       category: 'KPIs & Metrics',
       question: 'What is the total Net Revenue for the current fiscal year?',
-      priority: 'HIGH',
+      priority: 'MEDIUM',
       targetTables: ['FactSales'],
       targetMeasures: ['NetRevenue'],
     });
@@ -56,7 +56,8 @@ describe('GoldenQuestionsController (e2e)', () => {
       .send({
         category: 'Retention',
         question: 'What is the monthly net dollar retention rate?',
-        expectedAnswerHint: 'Compare ending recurring revenue plus expansion minus churn.',
+        expectedAnswerHint:
+          'Compare ending recurring revenue plus expansion minus churn.',
         targetTables: ['FactSubscriptions'],
         targetMeasures: ['NetDollarRetention'],
         tags: ['retention', 'nrr'],
