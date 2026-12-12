@@ -124,7 +124,7 @@ export class PbirController {
       return {
         available: false,
         message:
-          'No report-layout.json has been converted yet for this organization. POST /convert first.',
+          'No report-layout.json has been converted yet for this organization. Convert first.',
       };
     }
 
