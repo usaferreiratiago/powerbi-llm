@@ -31,9 +31,14 @@ import { ReportModule } from './report/report.module'
 import { ReportViewerModule } from './reportviewer/reportviewer.module'
 import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
 import { PbirModule } from './pbir/pbir.module'
+//import { CacheModule } from './cache/cache.module'
 
 @Module({
   imports: [
+    // CacheModule.register({
+    //   isGlobal: true, 
+    //   ttl: 60 * 60 * 1000,
+    //   max: 500 }), 
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
     LoggerModule.forRoot({
       pinoHttp: {
@@ -86,6 +91,7 @@ import { PbirModule } from './pbir/pbir.module'
     ReportViewerModule,
     GoldenQuestionsModule, 
     PbirModule,
+    // CacheModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
