@@ -1,5 +1,4 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
-import { Type } from 'class-transformer'
 import {
   IsBoolean,
   IsEnum,
@@ -22,7 +21,8 @@ export class CreateTmdlDto {
   name!: string
 
   @ApiProperty({
-    description: 'Original raw TMDL content exported from Power BI (without enrichment annotations).',
+    description:
+      'Original raw TMDL content exported from Power BI (without enrichment annotations).',
     example: 'table ACTIVE_CUSTOMER_MONTH\n\tlineageTag: ...',
   })
   @IsString()
@@ -31,7 +31,8 @@ export class CreateTmdlDto {
   rawContent!: string
 
   @ApiPropertyOptional({
-    description: 'Optional semantic model ID to associate with this TMDL document.',
+    description:
+      'Optional semantic model ID to associate with this TMDL document.',
   })
   @IsOptional()
   @IsUUID()
@@ -95,6 +96,15 @@ export class EnrichTmdlDto {
   useAi?: boolean
 
   @ApiPropertyOptional({
+    description:
+      'Whether newly generated AI terms and definitions should be automatically saved into the organization Glossary.',
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  syncToGlossary?: boolean
+
+  @ApiPropertyOptional({
     description: 'Enrichment status annotation value.',
     default: 'Enriched - AI + Glossary',
   })
@@ -112,6 +122,7 @@ export class EnrichTmdlDto {
   @MaxLength(4000)
   instructions?: string
 }
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1

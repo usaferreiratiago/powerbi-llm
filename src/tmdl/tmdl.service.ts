@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common'
 import { AiService } from '../ai/ai.service'
 import { AuditService } from '../audit/audit.service'
-import type { GlossaryTerm } from '../generated/prisma/client'
+import type { GlossaryTerm, Prisma } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { CreateTmdlDto, EnrichTmdlDto, UpdateTmdlDto } from './dto/tmdl.dto'
 
@@ -21,9 +21,17 @@ type AiEnrichmentPayload = {
 }
 
 type GlossaryEntry = {
+  id?: string
   term: string
   definition: string
   synonyms: string[]
+}
+
+type CandidateGlossaryTerm = {
+  term: string
+  definition: string
+  synonyms: string[]
+  sourceType: 'table' | 'measure' | 'column'
 }
 
 @Injectable()
@@ -39,7 +47,7 @@ export class TmdlService {
     if (!match?.[1]) {
       return null
     }
-    return match[1].replace(/^'|'$/g, '').trim()
+    return this.unquoteIdentifier(match[1])
   }
 
   private unquoteIdentifier(token: string): string {
@@ -54,8 +62,26 @@ export class TmdlService {
     return trimmed
   }
 
+  private normalizeTermKey(value: string): string {
+    return value
+      .toLowerCase()
+      .replace(/[_\s-]+/g, ' ')
+      .trim()
+  }
+
   private escapeTmdlString(value: string): string {
     return value.replace(/\r?\n/g, ' ').replace(/"/g, '\\"').trim()
+  }
+
+  private extractSynonyms(rawSynonyms: Prisma.JsonValue | unknown): string[] {
+    if (!Array.isArray(rawSynonyms)) {
+      return []
+    }
+
+    return rawSynonyms
+      .filter((item: unknown): item is string => typeof item === 'string')
+      .map((item: string) => item.trim())
+      .filter(Boolean)
   }
 
   private async ensureOrganization(orgId: string) {
@@ -75,52 +101,61 @@ export class TmdlService {
       orderBy: { term: 'asc' },
     })
 
-    return rows.map((row: GlossaryTerm): GlossaryEntry => {
-      const rawSynonyms: unknown[] = Array.isArray(row.synonyms)
-        ? row.synonyms
-        : []
-      const synonyms: string[] = rawSynonyms
-        .filter((s: unknown): s is string => typeof s === 'string')
-        .map((s: string) => s.trim())
-        .filter(Boolean)
-
-      return {
+    return rows.map(
+      (row: GlossaryTerm): GlossaryEntry => ({
+        id: row.id,
         term: row.term.trim(),
         definition: row.definition.trim(),
-        synonyms,
-      }
-    })
+        synonyms: this.extractSynonyms(row.synonyms),
+      }),
+    )
   }
 
   private findGlossaryMatch(
     targetName: string,
     glossary: GlossaryEntry[],
   ): GlossaryEntry | undefined {
-    const normalizedTarget = targetName
-      .toLowerCase()
-      .replace(/[_\s-]+/g, ' ')
-      .trim()
+    const normalizedTarget = this.normalizeTermKey(targetName)
     if (!normalizedTarget) {
       return undefined
     }
 
     return glossary.find((entry) => {
-      const normalizedTerm = entry.term
-        .toLowerCase()
-        .replace(/[_\s-]+/g, ' ')
-        .trim()
+      const normalizedTerm = this.normalizeTermKey(entry.term)
       if (normalizedTerm === normalizedTarget) {
         return true
       }
 
-      return entry.synonyms.some((syn) => {
-        const normalizedSyn = syn
-          .toLowerCase()
-          .replace(/[_\s-]+/g, ' ')
-          .trim()
-        return normalizedSyn === normalizedTarget
-      })
+      return entry.synonyms.some(
+        (syn: string) => this.normalizeTermKey(syn) === normalizedTarget,
+      )
     })
+  }
+
+  private parseAiJsonResponse(rawOutput: string): AiEnrichmentPayload {
+    const stripped = rawOutput
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim()
+
+    try {
+      const parsed = JSON.parse(stripped) as AiEnrichmentPayload
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      const firstBrace = stripped.indexOf('{')
+      const lastBrace = stripped.lastIndexOf('}')
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        try {
+          const sliced = stripped.slice(firstBrace, lastBrace + 1)
+          const parsed = JSON.parse(sliced) as AiEnrichmentPayload
+          return parsed && typeof parsed === 'object' ? parsed : {}
+        } catch {
+          return {}
+        }
+      }
+      return {}
+    }
   }
 
   private async generateAiEnrichment(
@@ -147,6 +182,7 @@ export class TmdlService {
 
       const prompt = [
         'Analyze this Power BI TMDL table definition and return ONLY a valid JSON object (no markdown fences, no commentary).',
+        'Provide clear business-friendly descriptions and business synonyms in English for the table, measures, and columns so new terms can be registered in the enterprise business glossary.',
         'JSON schema:',
         '{',
         '  "table": { "description": "string", "synonyms": ["string"] },',
@@ -170,17 +206,147 @@ export class TmdlService {
         maxTokens: 2048,
       })
 
-      const cleaned = result.output
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim()
-
-      const parsed = JSON.parse(cleaned) as AiEnrichmentPayload
-      return parsed && typeof parsed === 'object' ? parsed : {}
+      return this.parseAiJsonResponse(result.output)
     } catch {
       return {}
     }
+  }
+
+  private collectCandidateTerms(
+    rawContent: string,
+    aiPayload: AiEnrichmentPayload,
+  ): CandidateGlossaryTerm[] {
+    const candidates: CandidateGlossaryTerm[] = []
+
+    const pushCandidate = (
+      rawName: string,
+      annotations: MemberAnnotations | undefined,
+      sourceType: 'table' | 'measure' | 'column',
+    ) => {
+      const cleanName = this.unquoteIdentifier(rawName)
+      const description = annotations?.description?.trim()
+      if (!cleanName || !description) {
+        return
+      }
+
+      const rawSynonyms = Array.isArray(annotations?.synonyms)
+        ? annotations.synonyms
+        : []
+
+      const synonyms = Array.from(
+        new Set(
+          rawSynonyms
+            .filter((item: unknown): item is string => typeof item === 'string')
+            .map((item: string) => item.trim())
+            .filter(
+              (item: string) =>
+                Boolean(item) &&
+                this.normalizeTermKey(item) !== this.normalizeTermKey(cleanName),
+            ),
+        ),
+      ).slice(0, 20)
+
+      candidates.push({
+        term: cleanName.slice(0, 160),
+        definition: description.slice(0, 4000),
+        synonyms,
+        sourceType,
+      })
+    }
+
+    const tableName = this.extractTableName(rawContent)
+    if (tableName && aiPayload.table) {
+      pushCandidate(tableName, aiPayload.table, 'table')
+    }
+
+    if (aiPayload.measures && typeof aiPayload.measures === 'object') {
+      for (const [measureName, annotations] of Object.entries(
+        aiPayload.measures,
+      )) {
+        pushCandidate(measureName, annotations, 'measure')
+      }
+    }
+
+    if (aiPayload.columns && typeof aiPayload.columns === 'object') {
+      for (const [columnName, annotations] of Object.entries(
+        aiPayload.columns,
+      )) {
+        pushCandidate(columnName, annotations, 'column')
+      }
+    }
+
+    return candidates
+  }
+
+  private async syncAiTermsToGlossary(
+    orgId: string,
+    actorId: string,
+    tmdlDocId: string,
+    tmdlDocName: string,
+    rawContent: string,
+    existingGlossary: GlossaryEntry[],
+    aiPayload: AiEnrichmentPayload,
+  ): Promise<GlossaryTerm[]> {
+    const candidates = this.collectCandidateTerms(rawContent, aiPayload)
+    if (candidates.length === 0) {
+      return []
+    }
+
+    const knownKeys = new Set<string>()
+    for (const entry of existingGlossary) {
+      knownKeys.add(this.normalizeTermKey(entry.term))
+      for (const syn of entry.synonyms) {
+        knownKeys.add(this.normalizeTermKey(syn))
+      }
+    }
+
+    const toCreate: CandidateGlossaryTerm[] = []
+    for (const candidate of candidates) {
+      const normalized = this.normalizeTermKey(candidate.term)
+      if (!normalized || knownKeys.has(normalized)) {
+        continue
+      }
+
+      knownKeys.add(normalized)
+      for (const syn of candidate.synonyms) {
+        knownKeys.add(this.normalizeTermKey(syn))
+      }
+      toCreate.push(candidate)
+    }
+
+    if (toCreate.length === 0) {
+      return []
+    }
+
+    const createdTerms: GlossaryTerm[] = await this.prisma.$transaction(
+      toCreate.map((item) =>
+        this.prisma.glossaryTerm.create({
+          data: {
+            organizationId: orgId,
+            term: item.term,
+            definition: item.definition,
+            synonyms: item.synonyms,
+            createdById: actorId,
+          },
+        }),
+      ),
+    )
+
+    await this.audit.record({
+      organizationId: orgId,
+      actorId,
+      action: 'glossary.auto_created_from_tmdl',
+      entity: 'glossary_term',
+      entityId: tmdlDocId,
+      metadata: {
+        tmdlDocumentId: tmdlDocId,
+        tmdlDocumentName: tmdlDocName,
+        createdCount: createdTerms.length,
+        terms: createdTerms.map((t: GlossaryTerm) => t.term),
+      },
+    })
+
+    return createdTerms
   }
 
   private buildEnrichedTmdl(
@@ -226,7 +392,7 @@ export class TmdlService {
             ...(glossaryMatch ? [glossaryMatch.term] : []),
             ...(Array.isArray(aiData?.synonyms) ? aiData.synonyms : []),
           ]
-            .map((s) => s.trim())
+            .map((item: unknown) => (typeof item === 'string' ? item.trim() : ''))
             .filter(Boolean),
         ),
       )
@@ -441,21 +607,49 @@ export class TmdlService {
     dto: EnrichTmdlDto,
   ) {
     const doc = await this.getById(orgId, id)
-    const glossary = await this.loadGlossaryEntries(orgId)
+    const existingGlossary = await this.loadGlossaryEntries(orgId)
+    const useAi = dto.useAi !== false
+    const syncToGlossary = dto.syncToGlossary !== false
+
     const aiPayload = await this.generateAiEnrichment(
       orgId,
       actorId,
       doc.rawContent,
-      glossary,
+      existingGlossary,
       dto,
     )
+
+    const createdGlossaryTerms =
+      useAi && syncToGlossary
+        ? await this.syncAiTermsToGlossary(
+            orgId,
+            actorId,
+            doc.id,
+            doc.name,
+            doc.rawContent,
+            existingGlossary,
+            aiPayload,
+          )
+        : []
+
+    const combinedGlossary: GlossaryEntry[] = [
+      ...existingGlossary,
+      ...createdGlossaryTerms.map(
+        (row: GlossaryTerm): GlossaryEntry => ({
+          id: row.id,
+          term: row.term.trim(),
+          definition: row.definition.trim(),
+          synonyms: this.extractSynonyms(row.synonyms),
+        }),
+      ),
+    ]
 
     const enrichmentStatus =
       dto.enrichmentStatus?.trim() || 'Enriched - AI + Glossary'
 
     const enrichedContent = this.buildEnrichedTmdl(
       doc.rawContent,
-      glossary,
+      combinedGlossary,
       aiPayload,
       enrichmentStatus,
     )
@@ -477,12 +671,26 @@ export class TmdlService {
       metadata: {
         name: updated.name,
         tableName: updated.tableName,
-        glossaryTermsCount: glossary.length,
-        useAi: dto.useAi !== false,
+        glossaryTermsCount: existingGlossary.length,
+        createdGlossaryTermsCount: createdGlossaryTerms.length,
+        createdGlossaryTerms: createdGlossaryTerms.map(
+          (t: GlossaryTerm) => t.term,
+        ),
+        useAi,
+        syncToGlossary,
       },
     })
 
-    return updated
+    return {
+      ...updated,
+      createdGlossaryTermsCount: createdGlossaryTerms.length,
+      createdGlossaryTerms: createdGlossaryTerms.map((t: GlossaryTerm) => ({
+        id: t.id,
+        term: t.term,
+        definition: t.definition,
+        synonyms: this.extractSynonyms(t.synonyms),
+      })),
+    }
   }
 
   async remove(orgId: string, id: string, actorId: string) {

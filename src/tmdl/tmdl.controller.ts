@@ -80,7 +80,7 @@ export class TmdlController {
   @Roles(Role.EDITOR)
   @ApiOperation({
     summary:
-      'Generate enriched TMDL annotations using configured AI and organization glossary terms, definitions, and synonyms',
+      'Generate enriched TMDL annotations using configured AI and organization glossary, and persist new AI terms into the Glossary',
   })
   enrich(
     @Param('orgId', ParseUUIDPipe) orgId: string,
@@ -105,6 +105,7 @@ export class TmdlController {
     return this.tmdlService.remove(orgId, id, user.sub)
   }
 }
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1

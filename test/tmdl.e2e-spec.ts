@@ -13,6 +13,13 @@ import { TestContext, closeTestApp, createTestApp } from './utils/app'
 import { bearer, registerUser } from './utils/auth'
 import { cleanDb } from './utils/db'
 
+type CreatedGlossaryTermSummary = {
+  id: string
+  term: string
+  definition: string
+  synonyms: string[]
+}
+
 type TmdlDocumentResponse = {
   id: string
   organizationId: string
@@ -24,6 +31,16 @@ type TmdlDocumentResponse = {
   status: string
   createdAt: string
   updatedAt: string
+  createdGlossaryTermsCount?: number
+  createdGlossaryTerms?: CreatedGlossaryTermSummary[]
+}
+
+type GlossaryTermRecord = {
+  id: string
+  organizationId: string
+  term: string
+  definition: string
+  synonyms: string[]
 }
 
 const SAMPLE_RAW_TMDL = `table ACTIVE_CUSTOMER_MONTH
@@ -105,7 +122,7 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
     expect(detail.enrichedContent).toBeNull()
   })
 
-  it('enriches TMDL using glossary terms/definitions/synonyms combined with AI annotations while preserving original rawContent', async () => {
+  it('enriches TMDL using glossary + AI annotations and automatically persists new AI terms into Glossary without duplicating existing ones', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
@@ -203,6 +220,14 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
     expect(enriched.status).toBe('ENRICHED')
     expect(enriched.rawContent).toBe(SAMPLE_RAW_TMDL)
     expect(enriched.enrichedContent).toBeTruthy()
+    expect(enriched.createdGlossaryTermsCount).toBe(2)
+
+    const createdTermNames = (enriched.createdGlossaryTerms ?? []).map(
+      (item) => item.term,
+    )
+    expect(createdTermNames).toEqual(
+      expect.arrayContaining(['__superprova Hi ticket', 'TIER_YTD_COD']),
+    )
 
     const tmdlText = enriched.enrichedContent!
     expect(tmdlText).toContain(
@@ -223,9 +248,35 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
     expect(tmdlText).toContain(
       'annotation EnrichmentStatus = "Draft - pending client validation"',
     )
+
+    const glossaryRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/glossary`)
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    const glossaryTerms = glossaryRes.body as GlossaryTermRecord[]
+    expect(glossaryTerms).toHaveLength(4)
+
+    const tierTerm = glossaryTerms.find((g) => g.term === 'TIER_YTD_COD')
+    expect(tierTerm).toBeDefined()
+    expect(tierTerm?.definition).toBe('Year-to-date customer loyalty tier.')
+    expect(tierTerm?.synonyms).toEqual(
+      expect.arrayContaining(['Customer Tier', 'YTDTier']),
+    )
+
+    const measureTerm = glossaryTerms.find(
+      (g) => g.term === '__superprova Hi ticket',
+    )
+    expect(measureTerm).toBeDefined()
+    expect(measureTerm?.definition).toBe(
+      'Technical test measure for receipt total.',
+    )
+    expect(measureTerm?.synonyms).toEqual(
+      expect.arrayContaining(['scontrino', 'receipt']),
+    )
   })
 
-  it('supports glossary-only enrichment when useAi is false, plus update and delete with audit logs', async () => {
+  it('supports glossary-only enrichment when useAi is false, skips glossary creation when syncToGlossary is false, and records audit logs on CRUD', async () => {
     const user = await registerUser(ctx.app)
 
     await request(ctx.app.getHttpServer())
@@ -238,6 +289,17 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
       })
       .expect(201)
 
+    await request(ctx.app.getHttpServer())
+      .put(`/api/v1/organizations/${user.organizationId}/ai/config`)
+      .set(bearer(user.accessToken))
+      .send({
+        provider: 'OPENAI',
+        model: 'gpt-4.1',
+        apiKey: 'sk-test-tmdl-nosync-key',
+        isActive: true,
+      })
+      .expect(200)
+
     const createRes = await request(ctx.app.getHttpServer())
       .post(`/api/v1/organizations/${user.organizationId}/tmdl`)
       .set(bearer(user.accessToken))
@@ -249,17 +311,59 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
 
     const doc = createRes.body as TmdlDocumentResponse
 
-    const enrichRes = await request(ctx.app.getHttpServer())
+    const glossaryOnlyRes = await request(ctx.app.getHttpServer())
       .post(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}/enrich`)
       .set(bearer(user.accessToken))
       .send({ useAi: false })
       .expect(201)
 
-    const enriched = enrichRes.body as TmdlDocumentResponse
-    expect(enriched.enrichedContent).toContain(
+    const glossaryOnlyBody = glossaryOnlyRes.body as TmdlDocumentResponse
+    expect(glossaryOnlyBody.enrichedContent).toContain(
       'annotation Description = "Year-to-date customer tier from glossary."',
     )
-    expect(enriched.enrichedContent).toContain('Loyalty Tier')
+    expect(glossaryOnlyBody.enrichedContent).toContain('Loyalty Tier')
+    expect(glossaryOnlyBody.createdGlossaryTermsCount).toBe(0)
+
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  columns: {
+                    ANNO_COD: {
+                      description: 'Unpersisted AI year description.',
+                      synonyms: ['Calendar Year Code'],
+                    },
+                  },
+                }),
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+    )
+
+    const noSyncRes = await request(ctx.app.getHttpServer())
+      .post(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}/enrich`)
+      .set(bearer(user.accessToken))
+      .send({ useAi: true, syncToGlossary: false })
+      .expect(201)
+
+    const noSyncBody = noSyncRes.body as TmdlDocumentResponse
+    expect(noSyncBody.createdGlossaryTermsCount).toBe(0)
+
+    const glossaryAfterRes = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/organizations/${user.organizationId}/glossary`)
+      .set(bearer(user.accessToken))
+      .expect(200)
+
+    expect(glossaryAfterRes.body as GlossaryTermRecord[]).toHaveLength(1)
 
     const patchRes = await request(ctx.app.getHttpServer())
       .patch(`/api/v1/organizations/${user.organizationId}/tmdl/${doc.id}`)
@@ -292,6 +396,7 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
     const actions = auditLogs.map((entry: { action: string }) => entry.action)
     expect(actions).toEqual([
       'tmdl.create',
+      'tmdl.enrich',
       'tmdl.enrich',
       'tmdl.update',
       'tmdl.delete',
@@ -332,3 +437,7 @@ describe('TMDL storage and AI + Glossary enrichment endpoints (e2e)', () => {
       .expect(401)
   })
 })
+/*
+ * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
+ * 18 15 6 5 18 18 5 9 18 1
+ */
