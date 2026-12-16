@@ -56,21 +56,22 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  companyProfile   CompanyProfile?
-  fabricConfig     FabricIntegrationConfig?
-  oktaConfig       OktaIntegrationConfig?
-  vpnConfig        VpnIntegrationConfig?
-  appRegistrations CloudAppRegistration[]
-  aiConfigs        AiProviderConfig[]
-  tmdlDocuments    TmdlDocument[]
-  goldenQuestions  GoldenQuestion[]
-  memberships      Membership[]
-  semanticModels   SemanticModel[]
-  measures         Measure[]
-  glossaryTerms    GlossaryTerm[]
-  auditLogs        AuditLog[]
-  chatSessions     ChatSession[]
-  chatMessages     ChatMessage[]
+  companyProfile     CompanyProfile?
+  fabricConfig       FabricIntegrationConfig?
+  oktaConfig         OktaIntegrationConfig?
+  vpnConfig          VpnIntegrationConfig?
+  appRegistrations   CloudAppRegistration[]
+  aiConfigs          AiProviderConfig[]
+  tmdlDocuments      TmdlDocument[]
+  goldenQuestions    GoldenQuestion[]
+  memberships        Membership[]
+  semanticModels     SemanticModel[]
+  measures           Measure[]
+  measuresImprovedAi MeasuresImprovedAi[]
+  glossaryTerms      GlossaryTerm[]
+  auditLogs          AuditLog[]
+  chatSessions       ChatSession[]
+  chatMessages       ChatMessage[]
 
   @@map("organizations")
 }
@@ -403,11 +404,12 @@ model SemanticModel {
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
-  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  measures        Measure[]
-  tmdlDocuments   TmdlDocument[]
-  goldenQuestions GoldenQuestion[]
-  chatSessions    ChatSession[]
+  organization       Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  measures           Measure[]
+  measuresImprovedAi MeasuresImprovedAi[]
+  tmdlDocuments      TmdlDocument[]
+  goldenQuestions    GoldenQuestion[]
+  chatSessions       ChatSession[]
 
   @@unique([organizationId, name])
   @@index([organizationId, status])
@@ -433,6 +435,31 @@ model Measure {
   @@unique([semanticModelId, name])
   @@index([organizationId])
   @@map("measures")
+}
+
+model MeasuresImprovedAi {
+  id                    String   @id @default(uuid(7))
+  organizationId        String
+  semanticModelId       String
+  sourceMeasureId       String?
+  name                  String
+  expression            String
+  description           String?
+  businessDefinition    String?
+  synonyms              Json     @default("[]")
+  approved              Boolean  @default(false)
+  improvementComparison String?
+  improvementPercentage Float    @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  organization  Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  semanticModel SemanticModel @relation(fields: [semanticModelId], references: [id], onDelete: Cascade)
+
+  @@unique([semanticModelId, name])
+  @@index([organizationId])
+  @@index([sourceMeasureId])
+  @@map("measures_improved_ai")
 }
 
 model GlossaryTerm {

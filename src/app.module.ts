@@ -31,6 +31,7 @@ import { ReportModule } from './report/report.module'
 import { ReportViewerModule } from './reportviewer/reportviewer.module'
 import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
 import { PbirModule } from './pbir/pbir.module'
+import { MeasuresImprovedAiModule } from './measuresimprovedai/measuresimprovedai.module'
 //import { CacheModule } from './cache/cache.module'
 
 @Module({
@@ -91,6 +92,7 @@ import { PbirModule } from './pbir/pbir.module'
     ReportViewerModule,
     GoldenQuestionsModule, 
     PbirModule,
+    MeasuresImprovedAiModule,
     // CacheModule,
   ],
   providers: [
