@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsString,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 
@@ -18,9 +19,10 @@ export class CreateMeasuresImprovedAiDto {
 
   @IsOptional()
   @IsString()
-  sourceMeasureId?: string;
+  sourceMeasureId?: string | null;
 
   @IsString()
+  @MaxLength(200)
   name!: string;
 
   @IsString()
@@ -28,15 +30,17 @@ export class CreateMeasuresImprovedAiDto {
 
   @IsOptional()
   @IsString()
-  description?: string;
+  @MaxLength(4000)
+  description?: string | null;
 
   @IsOptional()
   @IsString()
-  businessDefinition?: string;
+  @MaxLength(2000)
+  businessDefinition?: string | null;
 
   @IsOptional()
   @IsArray()
-  synonyms?: unknown[];
+  synonyms?: string[];
 
   @IsOptional()
   @IsBoolean()
@@ -44,7 +48,7 @@ export class CreateMeasuresImprovedAiDto {
 
   @IsOptional()
   @IsString()
-  improvementComparison?: string;
+  improvementComparison?: string | null;
 
   @IsOptional()
   @IsNumber()
@@ -56,6 +60,7 @@ export class CreateMeasuresImprovedAiDto {
 export class UpdateMeasuresImprovedAiDto {
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   name?: string;
 
   @IsOptional()
@@ -64,15 +69,17 @@ export class UpdateMeasuresImprovedAiDto {
 
   @IsOptional()
   @IsString()
-  description?: string;
+  @MaxLength(4000)
+  description?: string | null;
 
   @IsOptional()
   @IsString()
-  businessDefinition?: string;
+  @MaxLength(2000)
+  businessDefinition?: string | null;
 
   @IsOptional()
   @IsArray()
-  synonyms?: unknown[];
+  synonyms?: string[];
 
   @IsOptional()
   @IsBoolean()
@@ -80,7 +87,7 @@ export class UpdateMeasuresImprovedAiDto {
 
   @IsOptional()
   @IsString()
-  improvementComparison?: string;
+  improvementComparison?: string | null;
 
   @IsOptional()
   @IsNumber()
@@ -126,6 +133,7 @@ export class McpJsonRpcRequestDto {
   @IsObject()
   params?: Record<string, unknown>;
 }
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1

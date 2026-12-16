@@ -19,7 +19,7 @@ import {
 } from './dto/measuresimprovedai.dto';
 import { MeasuresImprovedAiService } from './measuresimprovedai.service';
 
-@Controller('api/v1/measures-improved-ai')
+@Controller('measures-improved-ai')
 export class MeasuresImprovedAiController {
   constructor(
     private readonly measuresImprovedAiService: MeasuresImprovedAiService,
@@ -101,6 +101,7 @@ export class MeasuresImprovedAiController {
     return this.measuresImprovedAiService.remove(id);
   }
 }
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1

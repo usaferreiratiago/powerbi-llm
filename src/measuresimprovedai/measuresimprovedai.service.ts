@@ -1,9 +1,7 @@
 import {
   BadRequestException,
   Injectable,
-  Logger,
   NotFoundException,
-  OnModuleInit,
 } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -40,20 +38,8 @@ export interface McpToolDefinition {
 }
 
 @Injectable()
-export class MeasuresImprovedAiService implements OnModuleInit {
-  private readonly logger = new Logger(MeasuresImprovedAiService.name);
-
+export class MeasuresImprovedAiService {
   constructor(private readonly prisma: PrismaService) {}
-
-  async onModuleInit(): Promise<void> {
-    try {
-      await this.prisma.$connect();
-    } catch (error) {
-      this.logger.warn(
-        `Prisma initial connect warning in MeasuresImprovedAiService: ${String(error)}`,
-      );
-    }
-  }
 
   /* ------------------------------------------------------------------------ */
   /* MCP Protocol & Best-Practices DAX Engine                                 */
@@ -297,7 +283,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       );
     }
 
-    // 2. Avoid FILTER(ALL(...)) or FILTER(Table, ...) when boolean filter predicates are possible
+    // 2. Avoid FILTER(ALL(...)) table scans inside CALCULATE
     if (/FILTER\s*\(\s*(ALL|VALUES|DISTINCT)\s*\(/i.test(candidate)) {
       findings.push({
         ruleId: 'DAX-CALCULATE-PREDICATE',
@@ -344,7 +330,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       ].join('\n');
     }
 
-    // 5. Ensure baseline improvement if expression had syntax or formatting gaps
+    // 5. Ensure baseline improvement if expression had no structural anti-patterns
     if (findings.length === 0) {
       findings.push({
         ruleId: 'DAX-FORMATTING-STANDARD',
@@ -354,7 +340,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
         detail:
           'Formatted DAX expression following Microsoft & SQLBI readability standards and verified filter-context clarity.',
       });
-      candidate = `VAR _Result =\n    ${originalExpression}\nRETURN\n    _Result`;
+      candidate = `VAR _Result =\n    ${originalExpression || 'BLANK()'}\nRETURN\n    _Result`;
     }
 
     const rawScore = findings.reduce(
@@ -423,7 +409,9 @@ export class MeasuresImprovedAiService implements OnModuleInit {
     const sourceMeasures = await this.prisma.measure.findMany({
       where: {
         organizationId: dto.organizationId,
-        ...(dto.semanticModelId ? { semanticModelId: dto.semanticModelId } : {}),
+        ...(dto.semanticModelId
+          ? { semanticModelId: dto.semanticModelId }
+          : {}),
         ...(shouldFilterByIds ? { id: { in: dto.measureIds } } : {}),
       },
       orderBy: { createdAt: 'asc' },
@@ -441,7 +429,6 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       findings: DaxRuleFinding[];
     }> = [];
 
-    // Process each Measure expression one by one in sequence
     for (let index = 0; index < sourceMeasures.length; index++) {
       const measure = sourceMeasures[index];
       const sourceExpression = measure.expression ?? '';
@@ -458,7 +445,9 @@ export class MeasuresImprovedAiService implements OnModuleInit {
         .filter(Boolean)
         .join(' — ');
 
-      const synonymsJson = (measure.synonyms ?? []) as Prisma.InputJsonValue;
+      const synonymsValue = this.normalizeSynonymsArray(
+        measure.synonyms,
+      ) as Prisma.InputJsonValue;
 
       const existing = await this.prisma.measuresImprovedAi.findUnique({
         where: {
@@ -483,7 +472,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
             expression: analysis.improvedExpression,
             description: combinedDescription,
             businessDefinition: measure.businessDefinition,
-            synonyms: synonymsJson,
+            synonyms: synonymsValue,
             approved: measure.approved,
             improvementComparison: analysis.improvementComparison,
             improvementPercentage: analysis.improvementPercentage,
@@ -499,7 +488,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
             expression: analysis.improvedExpression,
             description: combinedDescription,
             businessDefinition: measure.businessDefinition,
-            synonyms: synonymsJson,
+            synonyms: synonymsValue,
             approved: measure.approved,
             improvementComparison: analysis.improvementComparison,
             improvementPercentage: analysis.improvementPercentage,
@@ -550,7 +539,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       if (!trimmed) return [];
       if (trimmed.startsWith('[')) {
         try {
-          const parsed = JSON.parse(trimmed);
+          const parsed: unknown = JSON.parse(trimmed);
           if (Array.isArray(parsed)) {
             return parsed.map((s) => String(s).trim()).filter(Boolean);
           }
@@ -582,10 +571,6 @@ export class MeasuresImprovedAiService implements OnModuleInit {
     ];
   }
 
-  /**
-   * Builds a complete `_measure.tmdl` file containing all AI-improved DAX
-   * measures from `MeasuresImprovedAi` for the specified organization.
-   */
   async exportMeasureTmdl(options: {
     organizationId: string;
     semanticModelId?: string;
@@ -708,7 +693,9 @@ export class MeasuresImprovedAiService implements OnModuleInit {
         expression: dto.expression,
         description: dto.description ?? null,
         businessDefinition: dto.businessDefinition ?? null,
-        synonyms: (dto.synonyms ?? []) as Prisma.InputJsonValue,
+        synonyms: this.normalizeSynonymsArray(
+          dto.synonyms,
+        ) as Prisma.InputJsonValue,
         approved: dto.approved ?? false,
         improvementComparison: dto.improvementComparison ?? null,
         improvementPercentage: dto.improvementPercentage ?? 0,
@@ -730,7 +717,11 @@ export class MeasuresImprovedAiService implements OnModuleInit {
           ? { businessDefinition: dto.businessDefinition }
           : {}),
         ...(dto.synonyms !== undefined
-          ? { synonyms: dto.synonyms as Prisma.InputJsonValue }
+          ? {
+              synonyms: this.normalizeSynonymsArray(
+                dto.synonyms,
+              ) as Prisma.InputJsonValue,
+            }
           : {}),
         ...(dto.approved !== undefined ? { approved: dto.approved } : {}),
         ...(dto.improvementComparison !== undefined
@@ -750,6 +741,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
     });
   }
 }
+
 
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
