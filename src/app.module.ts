@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common'
 import { ConfigModule } from '@nestjs/config'
 import { APP_GUARD } from '@nestjs/core'
+import { CacheModule } from '@nestjs/cache-manager'
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler'
 import { LoggerModule } from 'nestjs-pino'
 import { randomUUID } from 'node:crypto'
@@ -32,14 +33,22 @@ import { ReportViewerModule } from './reportviewer/reportviewer.module'
 import { GoldenQuestionsModule } from './goldenquestions/goldenquestions.module'
 import { PbirModule } from './pbir/pbir.module'
 import { MeasuresImprovedAiModule } from './measuresimprovedai/measuresimprovedai.module'
-//import { CacheModule } from './cache/cache.module'
 
 @Module({
   imports: [
-    // CacheModule.register({
-    //   isGlobal: true, 
-    //   ttl: 60 * 60 * 1000,
-    //   max: 500 }), 
+    // -----------------------------------------------------------------------
+    // Global in-memory cache.
+    // API: @nestjs/cache-manager v3 + cache-manager v5.
+    //   - `ttl` is in MILLISECONDS (v5 change; v4 used seconds).
+    //   - `isGlobal: true` makes CACHE_MANAGER injectable anywhere without
+    //     re-importing CacheModule in feature modules.
+    //   - `max` caps the number of entries in the in-memory store.
+    // -----------------------------------------------------------------------
+    CacheModule.register({
+      isGlobal: true,
+      ttl: 60 * 60 * 1000, // 1 hour
+      max: 500,
+    }),
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
     LoggerModule.forRoot({
       pinoHttp: {
@@ -90,10 +99,9 @@ import { MeasuresImprovedAiModule } from './measuresimprovedai/measuresimproveda
     TmdlCompareModule,
     ReportModule,
     ReportViewerModule,
-    GoldenQuestionsModule, 
+    GoldenQuestionsModule,
     PbirModule,
     MeasuresImprovedAiModule,
-    // CacheModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
@@ -101,6 +109,7 @@ import { MeasuresImprovedAiModule } from './measuresimprovedai/measuresimproveda
   ],
 })
 export class AppModule {}
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1
