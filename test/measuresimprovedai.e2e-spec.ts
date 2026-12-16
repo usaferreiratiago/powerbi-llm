@@ -1,64 +1,48 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 
-async function obtainBearerToken(
-  app: INestApplication,
+async function createAuthenticatedBearerToken(
+  moduleFixture: TestingModule,
   prisma: PrismaService,
   orgId: string,
 ): Promise<string> {
   const email = `e2e-dax-${randomUUID().slice(0, 8)}@example.com`;
-  const password = 'TestPassword123!';
 
-  // Try standard registration/login endpoints used in NestJS auth modules
-  const registerRes = await request(app.getHttpServer())
-    .post('/api/v1/auth/register')
-    .send({
+  const user = await prisma.user.create({
+    data: {
       email,
-      password,
       name: 'DAX E2E Tester',
+      isActive: true,
+    },
+  });
+
+  await prisma.membership.create({
+    data: {
+      userId: user.id,
       organizationId: orgId,
-    });
+      role: 'OWNER',
+    },
+  });
 
-  if (registerRes.body?.accessToken) {
-    return registerRes.body.accessToken as string;
-  }
-  if (registerRes.body?.token) {
-    return registerRes.body.token as string;
-  }
-
-  // Ensure user & membership exist if register route differs
-  await prisma.user
-    .upsert({
-      where: { email },
-      update: {},
-      create: {
-        email,
-        name: 'DAX E2E Tester',
-        isActive: true,
-      },
-    })
-    .catch(() => undefined);
-
-  const loginRes = await request(app.getHttpServer())
-    .post('/api/v1/auth/login')
-    .send({ email, password });
-
-  const token =
-    loginRes.body?.accessToken ??
-    loginRes.body?.token ??
-    loginRes.body?.data?.accessToken;
-
-  if (!token) {
+  const jwtService = moduleFixture.get(JwtService, { strict: false });
+  if (!jwtService) {
     throw new Error(
-      `Unable to obtain Bearer token for e2e tests. Last login status: ${loginRes.status} body: ${JSON.stringify(loginRes.body)}`,
+      'JwtService not found in moduleFixture. Check how your auth guard verifies tokens (e.g., another *.e2e-spec.ts file).',
     );
   }
 
-  return token as string;
+  return jwtService.sign({
+    sub: user.id,
+    userId: user.id,
+    email: user.email,
+    organizationId: orgId,
+    role: 'OWNER',
+  });
 }
 
 describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
@@ -121,7 +105,11 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
     });
     sourceMeasureId = measure.id;
 
-    authToken = await obtainBearerToken(app, prisma, orgId);
+    authToken = await createAuthenticatedBearerToken(
+      moduleFixture,
+      prisma,
+      orgId,
+    );
   });
 
   afterAll(async () => {
@@ -319,7 +307,6 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
       .expect(404);
   });
 });
-
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1
