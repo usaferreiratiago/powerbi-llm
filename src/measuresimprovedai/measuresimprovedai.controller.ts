@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -50,6 +51,23 @@ export class MeasuresImprovedAiController {
     return this.measuresImprovedAiService.improveMeasuresFromModel(dto);
   }
 
+  /* --------------------------- TMDL Export Endpoint ----------------------- */
+
+  @Get('export/tmdl')
+  @Header('Content-Type', 'text/plain; charset=utf-8')
+  @Header('Content-Disposition', 'attachment; filename="_measure.tmdl"')
+  async exportMeasureTmdl(
+    @Query('organizationId') organizationId: string,
+    @Query('semanticModelId') semanticModelId?: string,
+    @Query('approvedOnly') approvedOnly?: string,
+  ): Promise<string> {
+    return this.measuresImprovedAiService.exportMeasureTmdl({
+      organizationId,
+      semanticModelId,
+      approvedOnly: approvedOnly === 'true',
+    });
+  }
+
   /* ------------------------------ CRUD Endpoints -------------------------- */
 
   @Get()
@@ -83,3 +101,7 @@ export class MeasuresImprovedAiController {
     return this.measuresImprovedAiService.remove(id);
   }
 }
+/*
+ * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
+ * 18 15 6 5 18 18 5 9 18 1
+ */

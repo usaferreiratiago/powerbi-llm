@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -94,7 +95,7 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       {
         name: 'improve_organization_measures',
         description:
-          'Reads all Measure records for an organization (and optional semanticModelId), applies DAX best practices, and persists optimized records into MeasuresImprovedAi.',
+          'Iterates through every Measure record expression for an organization (and optional semanticModelId), applies AI/DAX best-practice improvements one by one, and automatically persists all improved expressions into MeasuresImprovedAi.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -102,6 +103,20 @@ export class MeasuresImprovedAiService implements OnModuleInit {
             semanticModelId: { type: 'string' },
             measureIds: { type: 'array', items: { type: 'string' } },
             overwriteExisting: { type: 'boolean' },
+          },
+          required: ['organizationId'],
+        },
+      },
+      {
+        name: 'export_measures_improved_tmdl',
+        description:
+          'Exports a complete _measure.tmdl definition containing all AI-improved DAX measures for an organization and optional semantic model.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            organizationId: { type: 'string' },
+            semanticModelId: { type: 'string' },
+            approvedOnly: { type: 'boolean' },
           },
           required: ['organizationId'],
         },
@@ -195,6 +210,32 @@ export class MeasuresImprovedAiService implements OnModuleInit {
                 {
                   type: 'text',
                   text: JSON.stringify(saved, null, 2),
+                },
+              ],
+            },
+          };
+        }
+
+        if (toolName === 'export_measures_improved_tmdl') {
+          const organizationId = String(args.organizationId ?? '');
+          const tmdlContent = await this.exportMeasureTmdl({
+            organizationId,
+            semanticModelId: args.semanticModelId
+              ? String(args.semanticModelId)
+              : undefined,
+            approvedOnly:
+              typeof args.approvedOnly === 'boolean'
+                ? args.approvedOnly
+                : false,
+          });
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: tmdlContent,
                 },
               ],
             },
@@ -350,6 +391,12 @@ export class MeasuresImprovedAiService implements OnModuleInit {
     };
   }
 
+  /**
+   * Iterates sequentially through every Measure record in `prisma.measure`
+   * (reading each `measure.expression` one by one), applies AI/DAX best-practice
+   * improvements, and automatically writes the improved DAX expression into
+   * `prisma.measuresImprovedAi.expression`.
+   */
   async improveMeasuresFromModel(dto: OptimizeMeasuresWithMcpDto): Promise<{
     organizationId: string;
     semanticModelId?: string;
@@ -358,19 +405,26 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       sourceMeasureId: string;
       improvedRecordId: string;
       name: string;
+      originalExpression: string;
+      expression: string;
       improvementPercentage: number;
       description: string | null;
       improvementComparison: string | null;
       findings: DaxRuleFinding[];
     }>;
   }> {
+    if (!dto.organizationId || !dto.organizationId.trim()) {
+      throw new BadRequestException('organizationId is required.');
+    }
+
+    const shouldFilterByIds =
+      Array.isArray(dto.measureIds) && dto.measureIds.length > 0;
+
     const sourceMeasures = await this.prisma.measure.findMany({
       where: {
         organizationId: dto.organizationId,
         ...(dto.semanticModelId ? { semanticModelId: dto.semanticModelId } : {}),
-        ...(dto.measureIds && dto.measureIds.length > 0
-          ? { id: { in: dto.measureIds } }
-          : {}),
+        ...(shouldFilterByIds ? { id: { in: dto.measureIds } } : {}),
       },
       orderBy: { createdAt: 'asc' },
     });
@@ -379,16 +433,22 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       sourceMeasureId: string;
       improvedRecordId: string;
       name: string;
+      originalExpression: string;
+      expression: string;
       improvementPercentage: number;
       description: string | null;
       improvementComparison: string | null;
       findings: DaxRuleFinding[];
     }> = [];
 
-    for (const measure of sourceMeasures) {
+    // Process each Measure expression one by one in sequence
+    for (let index = 0; index < sourceMeasures.length; index++) {
+      const measure = sourceMeasures[index];
+      const sourceExpression = measure.expression ?? '';
+
       const analysis = this.analyzeAndImproveDaxExpression(
         measure.name,
-        measure.expression,
+        sourceExpression,
       );
 
       const combinedDescription = [
@@ -451,6 +511,8 @@ export class MeasuresImprovedAiService implements OnModuleInit {
         sourceMeasureId: measure.id,
         improvedRecordId: savedRecord.id,
         name: savedRecord.name,
+        originalExpression: analysis.originalExpression,
+        expression: savedRecord.expression,
         improvementPercentage: savedRecord.improvementPercentage,
         description: savedRecord.description,
         improvementComparison: savedRecord.improvementComparison,
@@ -464,6 +526,143 @@ export class MeasuresImprovedAiService implements OnModuleInit {
       processedCount: items.length,
       items,
     };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* TMDL Export (_measure.tmdl)                                              */
+  /* ------------------------------------------------------------------------ */
+
+  private formatTmdlIdentifier(name: string): string {
+    const trimmed = (name ?? '').trim() || 'Measure';
+    const needsQuotes = /[^A-Za-z0-9_.]/.test(trimmed);
+    if (!needsQuotes) {
+      return trimmed;
+    }
+    return `'${trimmed.replace(/'/g, "''")}'`;
+  }
+
+  private normalizeSynonymsArray(synonyms: unknown): string[] {
+    if (Array.isArray(synonyms)) {
+      return synonyms.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (typeof synonyms === 'string') {
+      const trimmed = synonyms.trim();
+      if (!trimmed) return [];
+      if (trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            return parsed.map((s) => String(s).trim()).filter(Boolean);
+          }
+        } catch {
+          // Fallback to comma split
+        }
+      }
+      return trimmed
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return [];
+  }
+
+  private formatTmdlExpressionBlock(expression: string): string[] {
+    const cleanExpr = (expression ?? '').trim();
+    const lines = cleanExpr.length > 0 ? cleanExpr.split(/\r?\n/) : ['BLANK()'];
+
+    if (lines.length === 1) {
+      return [`\texpression = ${lines[0].trim()}`];
+    }
+
+    return [
+      '\texpression =',
+      '\t\t```',
+      ...lines.map((line) => `\t\t${line}`),
+      '\t\t```',
+    ];
+  }
+
+  /**
+   * Builds a complete `_measure.tmdl` file containing all AI-improved DAX
+   * measures from `MeasuresImprovedAi` for the specified organization.
+   */
+  async exportMeasureTmdl(options: {
+    organizationId: string;
+    semanticModelId?: string;
+    approvedOnly?: boolean;
+  }): Promise<string> {
+    if (!options.organizationId || !options.organizationId.trim()) {
+      throw new BadRequestException(
+        'organizationId is required to export _measure.tmdl.',
+      );
+    }
+
+    const records = await this.prisma.measuresImprovedAi.findMany({
+      where: {
+        organizationId: options.organizationId,
+        ...(options.semanticModelId
+          ? { semanticModelId: options.semanticModelId }
+          : {}),
+        ...(options.approvedOnly ? { approved: true } : {}),
+      },
+      orderBy: [{ semanticModelId: 'asc' }, { name: 'asc' }],
+    });
+
+    const headerLines = [
+      '/// TMDL Measures Export — AI-Improved DAX Expressions',
+      `/// Organization ID: ${options.organizationId}`,
+      ...(options.semanticModelId
+        ? [`/// Semantic Model ID: ${options.semanticModelId}`]
+        : []),
+      `/// Total Measures Exported: ${records.length}`,
+      `/// Generated At: ${new Date().toISOString()}`,
+      '',
+    ];
+
+    if (records.length === 0) {
+      return [
+        ...headerLines,
+        '/// No AI-improved measures found for the requested filter.',
+      ].join('\n');
+    }
+
+    const measureBlocks: string[] = [];
+
+    for (const rec of records) {
+      const measureIdentifier = this.formatTmdlIdentifier(rec.name);
+      const blockLines: string[] = [];
+
+      const docText = (rec.businessDefinition || rec.description || '').trim();
+      if (docText) {
+        const docLines = docText.split(/\r?\n/);
+        for (const dLine of docLines) {
+          blockLines.push(`/// ${dLine}`);
+        }
+      }
+
+      blockLines.push(`measure ${measureIdentifier}`);
+      blockLines.push(...this.formatTmdlExpressionBlock(rec.expression));
+
+      const synonyms = this.normalizeSynonymsArray(rec.synonyms);
+      if (synonyms.length > 0) {
+        const formattedSynonyms = synonyms
+          .map((syn) => `'${syn.replace(/'/g, "''")}'`)
+          .join(', ');
+        blockLines.push(`\tsynonyms: [${formattedSynonyms}]`);
+      }
+
+      blockLines.push(
+        `\tannotation AiImprovementPercentage = ${Number(rec.improvementPercentage ?? 0)}`,
+      );
+      blockLines.push(`\tannotation AiApproved = ${Boolean(rec.approved)}`);
+      blockLines.push(
+        `\tannotation SemanticModelId = "${String(rec.semanticModelId).replace(/"/g, '\\"')}"`,
+      );
+
+      measureBlocks.push(blockLines.join('\n'));
+    }
+
+    return [...headerLines, measureBlocks.join('\n\n')].join('\n') + '\n';
   }
 
   /* ------------------------------------------------------------------------ */
