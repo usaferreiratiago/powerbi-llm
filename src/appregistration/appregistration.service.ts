@@ -1,11 +1,15 @@
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import {
   createCipheriv,
   createDecipheriv,
@@ -53,10 +57,109 @@ export interface CloudAppRegistrationView {
 
 @Injectable()
 export class AppRegistrationService {
+  private readonly logger = new Logger(AppRegistrationService.name);
+  private readonly listCacheTtlMs: number;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
-  ) {}
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    this.listCacheTtlMs = this.resolveListCacheTtl();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveListCacheTtl(): number {
+    const raw = this.config.get<string>('APPREG_CACHE_TTL_MS');
+    if (!raw) {
+      return 5 * 60 * 1000; // 5 minutes default
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return 5 * 60 * 1000;
+    }
+    return parsed;
+  }
+
+  private listCacheKey(orgId: string): string {
+    return `appreg:registrations:${orgId}`;
+  }
+
+  /**
+   * Cache-aside read of all CloudAppRegistration rows for an organization,
+   * transformed into view objects.
+   *
+   * The view layer strips the encrypted `clientSecret` column, so the cached
+   * payload NEVER contains secret material — only `hasClientSecret` and
+   * `clientSecretHint` (last 4 chars of the plaintext, computed at write time)
+   * are exposed. This mirrors the AiService pattern where `encryptedKey` is
+   * excluded from the serialized view.
+   *
+   * Falls back to the database on cache miss or cache backend failure; any
+   * cache error is logged as a warning and swallowed so the DB read is not
+   * blocked by a cache outage.
+   */
+  private async getCachedList(
+    organizationId: string,
+  ): Promise<CloudAppRegistrationView[]> {
+    const key = this.listCacheKey(organizationId);
+
+    try {
+      const cached = await this.cache.get<CloudAppRegistrationView[]>(key);
+      if (cached) {
+        this.logger.debug(
+          `Cache HIT ${key} (${cached.length} item${cached.length === 1 ? '' : 's'})`,
+        );
+        return cached;
+      }
+    } catch (err) {
+      this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+    }
+
+    this.logger.debug(`Cache MISS ${key} — loading from database`);
+
+    const records = await this.prisma.cloudAppRegistration.findMany({
+      where: { organizationId },
+      orderBy: [{ cloudProvider: 'asc' }, { displayName: 'asc' }],
+    });
+
+    const views = records.map(
+      (r: Parameters<AppRegistrationService['toView']>[0]) => this.toView(r),
+    );
+
+    try {
+      await this.cache.set(key, views, this.listCacheTtlMs);
+    } catch (err) {
+      this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+    }
+
+    return views;
+  }
+
+  /**
+   * Drops the per-organization registration list cache. Called after every
+   * mutation (upsert / delete / test status update) once the DB write has
+   * committed. Errors are swallowed — the TTL provides eventual consistency
+   * as a safety net.
+   */
+  private async invalidateListCache(organizationId: string): Promise<void> {
+    const key = this.listCacheKey(organizationId);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(
+        `Cache invalidation failed for ${key}: ${String(err)} — TTL will expire it`,
+      );
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Encryption                                                               */
+  /* ------------------------------------------------------------------------ */
 
   private getEncryptionKey(): Buffer {
     const rawKey =
@@ -115,6 +218,10 @@ export class AppRegistrationService {
     return `••••${trimmed.slice(-4)}`;
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Field parsing                                                            */
+  /* ------------------------------------------------------------------------ */
+
   private parseScopes(raw: unknown): string[] {
     if (!Array.isArray(raw)) {
       return [];
@@ -142,6 +249,10 @@ export class AppRegistrationService {
     }
     return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Validation helpers                                                       */
+  /* ------------------------------------------------------------------------ */
 
   private normalizeProvider(raw: string): CloudAppProvider {
     const upper = raw.trim().toUpperCase();
@@ -206,6 +317,10 @@ export class AppRegistrationService {
     }
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Authorization helpers                                                    */
+  /* ------------------------------------------------------------------------ */
+
   private async ensureOrganizationExists(organizationId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: organizationId },
@@ -252,6 +367,10 @@ export class AppRegistrationService {
       );
     }
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Serialization                                                            */
+  /* ------------------------------------------------------------------------ */
 
   private toView(record: {
     id: string;
@@ -313,6 +432,10 @@ export class AppRegistrationService {
     };
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Public API                                                               */
+  /* ------------------------------------------------------------------------ */
+
   async listRegistrations(
     organizationId: string,
     actorUserId?: string,
@@ -324,19 +447,14 @@ export class AppRegistrationService {
       ? this.normalizeProvider(providerFilter)
       : undefined;
 
-    const records = await this.prisma.cloudAppRegistration.findMany({
-      where: {
-        organizationId,
-        ...(normalizedProvider ? { cloudProvider: normalizedProvider } : {}),
-      },
-      orderBy: [{ cloudProvider: 'asc' }, { displayName: 'asc' }],
-    });
+    // Cached — the full list per org is small and rarely changes.
+    const all = await this.getCachedList(organizationId);
 
-    return {
-      items: records.map(
-        (r: Parameters<AppRegistrationService['toView']>[0]) => this.toView(r),
-      ),
-    };
+    const items = normalizedProvider
+      ? all.filter((r) => r.cloudProvider === normalizedProvider)
+      : all;
+
+    return { items };
   }
 
   async getRegistration(
@@ -346,20 +464,19 @@ export class AppRegistrationService {
   ): Promise<CloudAppRegistrationView> {
     await this.assertOrgMember(organizationId, actorUserId);
 
-    const record = await this.prisma.cloudAppRegistration.findFirst({
-      where: {
-        id: registrationId,
-        organizationId,
-      },
-    });
+    // Derive from the cached list — no extra DB round-trip. If the record was
+    // added via upsert, the list cache was invalidated; if it was deleted, it
+    // is no longer in the list and we correctly throw NotFoundException.
+    const all = await this.getCachedList(organizationId);
+    const found = all.find((r) => r.id === registrationId);
 
-    if (!record) {
+    if (!found) {
       throw new NotFoundException(
         `App registration ${registrationId} not found in organization ${organizationId}.`,
       );
     }
 
-    return this.toView(record);
+    return found;
   }
 
   async getDecryptedSecret(
@@ -367,6 +484,8 @@ export class AppRegistrationService {
     registrationId: string,
     actorUserId?: string,
   ): Promise<string | null> {
+    // Secrets are never cached — this method always reads directly from the
+    // database to minimize the exposure window. Admin-only by design.
     await this.assertOrgAdminOrOwner(organizationId, actorUserId);
 
     const record = await this.prisma.cloudAppRegistration.findFirst({
@@ -531,6 +650,8 @@ export class AppRegistrationService {
       },
     });
 
+    await this.invalidateListCache(organizationId);
+
     return this.toView(saved);
   }
 
@@ -558,6 +679,8 @@ export class AppRegistrationService {
     await this.prisma.cloudAppRegistration.delete({
       where: { id: registrationId },
     });
+
+    await this.invalidateListCache(organizationId);
 
     return { deleted: true, id: registrationId };
   }
@@ -637,6 +760,10 @@ export class AppRegistrationService {
         lastTestStatus: statusLabel,
       },
     });
+
+    // The list cache now carries stale lastValidatedAt/lastTestStatus values;
+    // drop it so the next list/get returns the freshly persisted status.
+    await this.invalidateListCache(organizationId);
 
     return {
       id: view.id,
