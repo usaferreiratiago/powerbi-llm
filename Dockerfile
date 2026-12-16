@@ -1,4 +1,3 @@
-
 # ---- Build stage ----
 FROM node:22-slim AS build
 
@@ -7,7 +6,7 @@ WORKDIR /app
 ENV NODE_ENV=development
 ENV PYTHON=/usr/bin/python3
 
-# Install native build dependencies required by better-sqlite3
+# Install native build dependencies required by native modules (e.g., better-sqlite3)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         openssl \
@@ -24,7 +23,8 @@ COPY package.json package-lock.json prisma.config.ts ./
 COPY prisma ./prisma
 
 # Install dependencies and generate Prisma Client
-RUN DATABASE_URL="file:./dev.db" npm ci
+RUN DATABASE_URL="file:./dev.db" npm ci \
+    && DATABASE_URL="file:./dev.db" npx prisma generate
 
 # Copy application source and build configuration
 COPY tsconfig*.json nest-cli.json ./
@@ -33,7 +33,7 @@ COPY src ./src
 # Build the application
 RUN npm run build
 
-# Remove development dependencies
+# Prune dev dependencies after building
 RUN npm prune --omit=dev
 
 
@@ -52,7 +52,7 @@ RUN apt-get update \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy production dependencies
+# Copy production dependencies and generated Prisma Client
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 
 # Copy compiled application
