@@ -3,6 +3,8 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -37,11 +39,13 @@ export class MeasuresImprovedAiController {
   }
 
   @Post('mcp/rpc')
+  @HttpCode(HttpStatus.OK)
   handleMcpRpc(@Body() body: McpJsonRpcRequestDto) {
     return this.measuresImprovedAiService.handleMcpJsonRpc(body);
   }
 
   @Post('mcp/optimize-measures')
+  @HttpCode(HttpStatus.OK)
   optimizeMeasures(@Body() dto: OptimizeMeasuresWithMcpDto) {
     return this.measuresImprovedAiService.improveMeasuresFromModel(dto);
   }
