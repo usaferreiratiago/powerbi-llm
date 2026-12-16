@@ -1,10 +1,14 @@
 import {
   BadGatewayException,
   BadRequestException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
 import {
   createCipheriv,
   createDecipheriv,
@@ -84,12 +88,15 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
 
 @Injectable()
 export class AiService {
+  private readonly logger = new Logger(AiService.name)
   private readonly encryptionKey: Buffer
+  private readonly configCacheTtlMs: number
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
   ) {
     const secret =
       this.config.get<string>('AI_ENCRYPTION_SECRET')?.trim() ||
@@ -97,7 +104,90 @@ export class AiService {
       this.config.get<string>('JWT_SECRET')?.trim() ||
       'powerbi-llm-local-ai-key-secret'
     this.encryptionKey = scryptSync(secret, 'powerbi-llm-ai-salt', 32)
+
+    this.configCacheTtlMs = this.resolveConfigCacheTtl()
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveConfigCacheTtl(): number {
+    const raw = this.config.get<string>('AI_CONFIG_CACHE_TTL_MS')
+    if (!raw) {
+      return 5 * 60 * 1000 // 5 minutes default
+    }
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return 5 * 60 * 1000
+    }
+    return parsed
+  }
+
+  private configCacheKey(orgId: string): string {
+    return `ai:provider-configs:${orgId}`
+  }
+
+  /**
+   * Cache-aside read of all AiProviderConfig rows for an organization.
+   * Falls back to the database on cache miss or cache backend failure.
+   * The raw `encryptedKey` column is what gets cached — decryption still
+   * happens per-request inside resolveExecutionContext.
+   */
+  private async getCachedProviderConfigs(
+    orgId: string,
+  ): Promise<AiProviderConfig[]> {
+    const key = this.configCacheKey(orgId)
+
+    try {
+      const cached = await this.cache.get<AiProviderConfig[]>(key)
+      if (cached) {
+        this.logger.debug(
+          `Cache HIT ${key} (${cached.length} row${cached.length === 1 ? '' : 's'})`,
+        )
+        return cached
+      }
+    } catch (err) {
+      this.logger.warn(`Cache read failed for ${key}: ${String(err)}`)
+    }
+
+    this.logger.debug(`Cache MISS ${key} — loading from database`)
+
+    const rows: AiProviderConfig[] =
+      await this.prisma.aiProviderConfig.findMany({
+        where: { organizationId: orgId },
+        orderBy: { updatedAt: 'desc' },
+      })
+
+    try {
+      await this.cache.set(key, rows, this.configCacheTtlMs)
+    } catch (err) {
+      this.logger.warn(`Cache write failed for ${key}: ${String(err)}`)
+    }
+
+    return rows
+  }
+
+  /**
+   * Drops the per-organization config cache. Called after every mutation
+   * (upsert / delete) once the DB transaction has committed. Errors are
+   * swallowed — the TTL provides eventual consistency as a safety net.
+   */
+  private async invalidateProviderConfigsCache(orgId: string): Promise<void> {
+    const key = this.configCacheKey(orgId)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated cache ${key}`)
+    } catch (err) {
+      this.logger.warn(
+        `Cache invalidation failed for ${key}: ${String(err)} — TTL will expire it`,
+      )
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Provider catalog                                                         */
+  /* ------------------------------------------------------------------------ */
 
   private toDtoProvider(value: PrismaAiProvider | AiProvider): AiProvider {
     return value as unknown as AiProvider
@@ -129,6 +219,10 @@ export class AiService {
   private getEnvApiKey(catalog: AiProviderCatalogItem): string {
     return this.config.get<string>(catalog.envKeyName)?.trim() || ''
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Encryption                                                               */
+  /* ------------------------------------------------------------------------ */
 
   private encryptSecret(plainText: string): {
     encryptedKey: string
@@ -166,11 +260,14 @@ export class AiService {
     const decipher = createDecipheriv('aes-256-gcm', this.encryptionKey, iv)
     decipher.setAuthTag(authTag)
 
-    return Buffer.concat([
-      decipher.update(encrypted),
-      decipher.final(),
-    ]).toString('utf8')
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString(
+      'utf8',
+    )
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Organization guard                                                       */
+  /* ------------------------------------------------------------------------ */
 
   private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
@@ -182,6 +279,10 @@ export class AiService {
       throw new NotFoundException(`Organization ${orgId} not found.`)
     }
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Config serialization                                                     */
+  /* ------------------------------------------------------------------------ */
 
   private serializeConfig(record: AiProviderConfig) {
     const provider = this.toDtoProvider(record.provider)
@@ -208,14 +309,14 @@ export class AiService {
     }
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Public API                                                               */
+  /* ------------------------------------------------------------------------ */
+
   async listConfigs(orgId: string) {
     await this.ensureOrganization(orgId)
 
-    const savedRows: AiProviderConfig[] =
-      await this.prisma.aiProviderConfig.findMany({
-        where: { organizationId: orgId },
-        orderBy: { updatedAt: 'desc' },
-      })
+    const savedRows = await this.getCachedProviderConfigs(orgId)
 
     const savedByProvider = new Map<AiProvider, AiProviderConfig>(
       savedRows.map((row) => [this.toDtoProvider(row.provider), row]),
@@ -338,6 +439,10 @@ export class AiService {
       })
     })) as AiProviderConfig
 
+    // Invalidate AFTER the transaction commits so a failed write
+    // doesn't leave the cache in an inconsistent state.
+    await this.invalidateProviderConfigsCache(orgId)
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -381,6 +486,8 @@ export class AiService {
       where: { id: existing.id },
     })
 
+    await this.invalidateProviderConfigsCache(orgId)
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -393,14 +500,15 @@ export class AiService {
     })
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Execution context resolution                                             */
+  /* ------------------------------------------------------------------------ */
+
   private async resolveExecutionContext(orgId: string, dto: GenerateAiDto) {
     await this.ensureOrganization(orgId)
 
-    const allConfigs: AiProviderConfig[] =
-      await this.prisma.aiProviderConfig.findMany({
-        where: { organizationId: orgId },
-        orderBy: { updatedAt: 'desc' },
-      })
+    // Cached — the config list rarely changes and is read on every generate.
+    const allConfigs = await this.getCachedProviderConfigs(orgId)
 
     const activeConfig = allConfigs.find((c) => c.isActive) ?? allConfigs[0]
     const provider: AiProvider =
@@ -449,6 +557,10 @@ export class AiService {
       maxTokens,
     }
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Provider HTTP calls                                                      */
+  /* ------------------------------------------------------------------------ */
 
   private async callClaude(params: {
     apiKey: string
@@ -599,6 +711,10 @@ export class AiService {
 
     return data?.choices?.[0]?.message?.content?.trim() || ''
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Generate                                                                 */
+  /* ------------------------------------------------------------------------ */
 
   async generate(orgId: string, actorId: string, dto: GenerateAiDto) {
     const ctx = await this.resolveExecutionContext(orgId, dto)
