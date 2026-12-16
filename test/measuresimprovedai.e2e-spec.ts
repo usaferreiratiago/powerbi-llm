@@ -5,9 +5,66 @@ import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 
+async function obtainBearerToken(
+  app: INestApplication,
+  prisma: PrismaService,
+  orgId: string,
+): Promise<string> {
+  const email = `e2e-dax-${randomUUID().slice(0, 8)}@example.com`;
+  const password = 'TestPassword123!';
+
+  // Try standard registration/login endpoints used in NestJS auth modules
+  const registerRes = await request(app.getHttpServer())
+    .post('/api/v1/auth/register')
+    .send({
+      email,
+      password,
+      name: 'DAX E2E Tester',
+      organizationId: orgId,
+    });
+
+  if (registerRes.body?.accessToken) {
+    return registerRes.body.accessToken as string;
+  }
+  if (registerRes.body?.token) {
+    return registerRes.body.token as string;
+  }
+
+  // Ensure user & membership exist if register route differs
+  await prisma.user
+    .upsert({
+      where: { email },
+      update: {},
+      create: {
+        email,
+        name: 'DAX E2E Tester',
+        isActive: true,
+      },
+    })
+    .catch(() => undefined);
+
+  const loginRes = await request(app.getHttpServer())
+    .post('/api/v1/auth/login')
+    .send({ email, password });
+
+  const token =
+    loginRes.body?.accessToken ??
+    loginRes.body?.token ??
+    loginRes.body?.data?.accessToken;
+
+  if (!token) {
+    throw new Error(
+      `Unable to obtain Bearer token for e2e tests. Last login status: ${loginRes.status} body: ${JSON.stringify(loginRes.body)}`,
+    );
+  }
+
+  return token as string;
+}
+
 describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
+  let authToken: string;
 
   let orgId: string;
   let semanticModelId: string;
@@ -63,6 +120,8 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
       },
     });
     sourceMeasureId = measure.id;
+
+    authToken = await obtainBearerToken(app, prisma, orgId);
   });
 
   afterAll(async () => {
@@ -83,6 +142,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('GET /api/v1/measures-improved-ai/mcp/manifest returns MCP server manifest', async () => {
     const res = await request(app.getHttpServer())
       .get('/api/v1/measures-improved-ai/mcp/manifest')
+      .set('Authorization', `Bearer ${authToken}`)
       .expect(200);
 
     expect(res.body).toMatchObject({
@@ -100,6 +160,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('GET /api/v1/measures-improved-ai/mcp/tools lists available DAX tools', async () => {
     const res = await request(app.getHttpServer())
       .get('/api/v1/measures-improved-ai/mcp/tools')
+      .set('Authorization', `Bearer ${authToken}`)
       .expect(200);
 
     expect(Array.isArray(res.body.tools)).toBe(true);
@@ -109,6 +170,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('POST /api/v1/measures-improved-ai/mcp/rpc handles initialize and analyze_dax_measure', async () => {
     const initRes = await request(app.getHttpServer())
       .post('/api/v1/measures-improved-ai/mcp/rpc')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         jsonrpc: '2.0',
         id: 1,
@@ -122,6 +184,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
 
     const toolRes = await request(app.getHttpServer())
       .post('/api/v1/measures-improved-ai/mcp/rpc')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         jsonrpc: '2.0',
         id: 2,
@@ -149,6 +212,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('POST /api/v1/measures-improved-ai/mcp/optimize-measures improves existing Measure records and persists comparison & percentage', async () => {
     const res = await request(app.getHttpServer())
       .post('/api/v1/measures-improved-ai/mcp/optimize-measures')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         organizationId: orgId,
         semanticModelId,
@@ -178,6 +242,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('POST /api/v1/measures-improved-ai creates a new improved measure record', async () => {
     const res = await request(app.getHttpServer())
       .post('/api/v1/measures-improved-ai')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         organizationId: orgId,
         semanticModelId,
@@ -204,6 +269,7 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   it('GET /api/v1/measures-improved-ai lists improved measures for the organization', async () => {
     const res = await request(app.getHttpServer())
       .get('/api/v1/measures-improved-ai')
+      .set('Authorization', `Bearer ${authToken}`)
       .query({ organizationId: orgId, semanticModelId })
       .expect(200);
 
@@ -212,8 +278,10 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   });
 
   it('GET /api/v1/measures-improved-ai/:id retrieves a single improved measure', async () => {
+    expect(createdRecordId).toBeDefined();
     const res = await request(app.getHttpServer())
       .get(`/api/v1/measures-improved-ai/${createdRecordId}`)
+      .set('Authorization', `Bearer ${authToken}`)
       .expect(200);
 
     expect(res.body.id).toBe(createdRecordId);
@@ -221,8 +289,10 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   });
 
   it('PATCH /api/v1/measures-improved-ai/:id updates an improved measure', async () => {
+    expect(createdRecordId).toBeDefined();
     const res = await request(app.getHttpServer())
       .patch(`/api/v1/measures-improved-ai/${createdRecordId}`)
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         approved: true,
         improvementPercentage: 42,
@@ -237,15 +307,19 @@ describe('MeasuresImprovedAi & DAX MCP (e2e)', () => {
   });
 
   it('DELETE /api/v1/measures-improved-ai/:id deletes an improved measure and returns 404 on subsequent fetch', async () => {
+    expect(createdRecordId).toBeDefined();
     await request(app.getHttpServer())
       .delete(`/api/v1/measures-improved-ai/${createdRecordId}`)
+      .set('Authorization', `Bearer ${authToken}`)
       .expect(200);
 
     await request(app.getHttpServer())
       .get(`/api/v1/measures-improved-ai/${createdRecordId}`)
+      .set('Authorization', `Bearer ${authToken}`)
       .expect(404);
   });
 });
+
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1
