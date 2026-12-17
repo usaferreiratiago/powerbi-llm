@@ -18,9 +18,9 @@ export class ReportViewerController {
     summary:
       'Parse and normalize a generated report layout JSON (such as product-report-layout.json) for viewer rendering',
   })
-  renderLayout(
+  async renderLayout(
     @Body() dto: RenderReportLayoutDto,
-  ): RenderedReportLayoutResponse {
+  ): Promise<RenderedReportLayoutResponse> {
     return this.reportViewerService.renderLayout(dto);
   }
 }
