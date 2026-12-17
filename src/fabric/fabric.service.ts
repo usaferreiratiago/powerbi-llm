@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   HttpException,
+  Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -8,6 +9,8 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
 import {
   createCipheriv,
   createDecipheriv,
@@ -15,6 +18,7 @@ import {
   randomBytes,
 } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
+import type { FabricIntegrationConfig } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { MicrosoftTokenService } from '../auth/microsoft/microsoft-token.service'
 import {
@@ -26,17 +30,6 @@ import {
 export const DEFAULT_FABRIC_POWERBI_MCP_URL =
   'https://api.fabric.microsoft.com/v1/mcp/powerbi'
 
-/**
- * The hosted Fabric Power BI MCP endpoint accepts only delegated user tokens
- * whose audience is the Fabric API. Client-credentials (app-only) tokens are
- * rejected, as are tokens issued for the Power BI REST API audience.
- *
- * Request a token via the authorization-code flow with:
- *   scope = https://api.fabric.microsoft.com/.default
- *   delegated permissions = Workspace.Read.All, Dataset.Read.All, Capacity.Read.All, …
- *
- * Keep this in sync with FABRIC_MCP_SCOPE in microsoft-token.service.ts.
- */
 export const DEFAULT_FABRIC_MCP_SCOPE =
   'https://api.fabric.microsoft.com/.default'
 
@@ -94,6 +87,16 @@ type CachedToken = {
   expiresAtMs: number
 }
 
+/**
+ * Cached shape wraps the raw FabricIntegrationConfig row so the "no row yet"
+ * state can be represented by `{ record: null }`. This lets a single stable
+ * cache key per org distinguish "cache miss" (undefined from cache.get) from
+ * "we checked and DB has no row" (cached record === null).
+ */
+type CachedConfigRow = {
+  record: FabricIntegrationConfig | null
+}
+
 @Injectable()
 export class FabricService {
   private readonly logger = new Logger(FabricService.name)
@@ -103,11 +106,13 @@ export class FabricService {
   private readonly defaultOauthScope: string
   private readonly requestTimeoutMs: number
   private readonly encryptionKey: Buffer
+  private readonly configCacheTtlMs: number
 
   /**
    * Cache for **client-credentials** tokens only (non-hosted MCP endpoints).
-   * Never used for the hosted Fabric MCP endpoint — MSAL handles per-user
-   * token caching through MicrosoftTokenService instead.
+   * Kept as a Map because its TTL is derived from the token's `expires_in`
+   * minus a 30s safety buffer — a per-entry semantic that doesn't fit the
+   * cache-aside pattern used for the config row.
    */
   private readonly clientCredentialsCache = new Map<string, CachedToken>()
 
@@ -116,6 +121,7 @@ export class FabricService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly microsoftTokenService: MicrosoftTokenService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
   ) {
     const configuredUrl =
       this.config.get<string>('FABRIC_POWERBI_MCP_URL') ??
@@ -162,6 +168,106 @@ export class FabricService {
     }
 
     this.encryptionKey = createHash('sha256').update(secretSeed).digest()
+
+    // Env: FABRIC_CONFIG_CACHE_TTL_MS (default 120000 = 2 min). 0 disables.
+    this.configCacheTtlMs = this.resolveConfigCacheTtl()
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                           */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveConfigCacheTtl(): number {
+    const raw = this.config.get<string>('FABRIC_CONFIG_CACHE_TTL_MS')
+    if (!raw) return 2 * 60 * 1000
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) return 2 * 60 * 1000
+    return parsed
+  }
+
+  private configCacheKey(orgId: string): string {
+    return `fabric:config:${orgId}`
+  }
+
+  /**
+   * Cache-aside read of the raw FabricIntegrationConfig row for an org.
+   * Returns `null` when no row exists (cached as `{ record: null }` to
+   * distinguish from a cache miss). Falls back to the DB on cache read
+   * failure — the MCP RPC path must never break because the cache is down.
+   */
+  private async getCachedConfigRow(
+    orgId: string,
+  ): Promise<FabricIntegrationConfig | null> {
+    const key = this.configCacheKey(orgId)
+
+    if (this.configCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<CachedConfigRow>(key)
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (record=${cached.record ? 'present' : 'none'})`,
+          )
+          return cached.record
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`)
+      }
+
+      this.logger.debug(`Cache MISS ${key} — loading from database`)
+    }
+
+    const record = await this.prisma.fabricIntegrationConfig.findUnique({
+      where: { organizationId: orgId },
+    })
+
+    if (this.configCacheTtlMs > 0) {
+      try {
+        await this.cache.set<CachedConfigRow>(
+          key,
+          { record },
+          this.configCacheTtlMs,
+        )
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`)
+      }
+    }
+
+    return record
+  }
+
+  /**
+   * Seeds the cache directly with a known value (used after upsert/delete
+   * so the immediately-following getConfig() call served in the same
+   * method doesn't round-trip to the DB again).
+   */
+  private async setCachedConfigRow(
+    orgId: string,
+    record: FabricIntegrationConfig | null,
+  ): Promise<void> {
+    if (this.configCacheTtlMs === 0) return
+    const key = this.configCacheKey(orgId)
+    try {
+      await this.cache.set<CachedConfigRow>(
+        key,
+        { record },
+        this.configCacheTtlMs,
+      )
+      this.logger.debug(
+        `Seeded cache ${key} (record=${record ? 'present' : 'none'})`,
+      )
+    } catch (err) {
+      this.logger.warn(`Cache seed failed for ${key}: ${String(err)}`)
+    }
+  }
+
+  private async invalidateConfigCache(orgId: string): Promise<void> {
+    const key = this.configCacheKey(orgId)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated cache ${key}`)
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`)
+    }
   }
 
   /* ---------------------------------------------------------------------- */
@@ -265,15 +371,13 @@ export class FabricService {
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Config CRUD (unchanged)                                                 */
+  /* Config CRUD (cache-aware)                                               */
   /* ---------------------------------------------------------------------- */
 
   async getConfig(orgId: string) {
     await this.ensureOrganization(orgId)
 
-    const record = await this.prisma.fabricIntegrationConfig.findUnique({
-      where: { organizationId: orgId },
-    })
+    const record = await this.getCachedConfigRow(orgId)
 
     if (!record) {
       const envEntraSecret = this.config.get<string>('ENTRA_CLIENT_SECRET')
@@ -322,19 +426,17 @@ export class FabricService {
       entraTenantId,
       entraRedirectUri: record.entraRedirectUri,
       hasEntraClientSecret: Boolean(decryptedEntraSecret),
-      entraClientSecretHint:
-        decryptedEntraSecret
-          ? (record.entraClientSecretHint ??
-            this.buildSecretHint(decryptedEntraSecret))
-          : null,
+      entraClientSecretHint: decryptedEntraSecret
+        ? (record.entraClientSecretHint ??
+          this.buildSecretHint(decryptedEntraSecret))
+        : null,
       pbiTenantId,
       pbiClientId,
       hasPbiClientSecret: Boolean(decryptedPbiSecret),
-      pbiClientSecretHint:
-        decryptedPbiSecret
-          ? (record.pbiClientSecretHint ??
-            this.buildSecretHint(decryptedPbiSecret))
-          : null,
+      pbiClientSecretHint: decryptedPbiSecret
+        ? (record.pbiClientSecretHint ??
+          this.buildSecretHint(decryptedPbiSecret))
+        : null,
       pbiWorkspaceId,
       pbiDatasetId,
       mcpEndpoint: this.normalizeEndpointUrl(record.mcpEndpoint),
@@ -346,12 +448,14 @@ export class FabricService {
     }
   }
 
-  async upsertConfig(orgId: string, actorId: string, dto: UpsertFabricConfigDto) {
+  async upsertConfig(
+    orgId: string,
+    actorId: string,
+    dto: UpsertFabricConfigDto,
+  ) {
     await this.ensureOrganization(orgId)
 
-    const existing = await this.prisma.fabricIntegrationConfig.findUnique({
-      where: { organizationId: orgId },
-    })
+    const existing = await this.getCachedConfigRow(orgId)
 
     const nextEntraClientId =
       dto.entraClientId !== undefined
@@ -446,7 +550,13 @@ export class FabricService {
       },
     })
 
+    // Drop any client-credentials token cached for this org — the underlying
+    // credentials may have changed, so the token must be re-acquired.
     this.clientCredentialsCache.delete(orgId)
+
+    // Seed the cache directly with the saved row so the `getConfig()` call
+    // below hits the cache instead of round-tripping to the DB again.
+    await this.setCachedConfigRow(orgId, saved)
 
     await this.audit.record({
       organizationId: orgId,
@@ -473,9 +583,7 @@ export class FabricService {
   async deleteConfig(orgId: string, actorId: string): Promise<void> {
     await this.ensureOrganization(orgId)
 
-    const existing = await this.prisma.fabricIntegrationConfig.findUnique({
-      where: { organizationId: orgId },
-    })
+    const existing = await this.getCachedConfigRow(orgId)
 
     if (!existing) {
       throw new NotFoundException(
@@ -488,6 +596,10 @@ export class FabricService {
     })
 
     this.clientCredentialsCache.delete(orgId)
+
+    // Seed the cache with `{ record: null }` — the next getConfig() HITs
+    // and returns the env fallback view without a DB round-trip.
+    await this.setCachedConfigRow(orgId, null)
 
     await this.audit.record({
       organizationId: orgId,
@@ -502,15 +614,13 @@ export class FabricService {
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Settings resolution                                                     */
+  /* Settings resolution (cache-aware)                                       */
   /* ---------------------------------------------------------------------- */
 
   private async resolveSettings(orgId: string): Promise<ResolvedFabricSettings> {
     await this.ensureOrganization(orgId)
 
-    const dbConfig = await this.prisma.fabricIntegrationConfig.findUnique({
-      where: { organizationId: orgId },
-    })
+    const dbConfig = await this.getCachedConfigRow(orgId)
 
     if (dbConfig) {
       if (!dbConfig.isActive) {
@@ -590,10 +700,6 @@ export class FabricService {
     }
   }
 
-  /**
-   * Single source of truth for the tenant ID used to build the MSAL authority.
-   * Org-level config wins; env var is a system-wide fallback.
-   */
   private resolveTenantId(settings: ResolvedFabricSettings): string | null {
     return (
       settings.pbiTenantId ||
@@ -634,11 +740,6 @@ export class FabricService {
   /* Token acquisition                                                       */
   /* ---------------------------------------------------------------------- */
 
-  /**
-   * Client-credentials token acquisition. Used **only** for non-hosted /
-   * custom MCP endpoints that explicitly support service-principal auth.
-   * The hosted Fabric MCP endpoint never reaches this method.
-   */
   private async acquireClientCredentialsToken(
     orgId: string,
     settings: ResolvedFabricSettings,
@@ -727,10 +828,6 @@ export class FabricService {
     }
   }
 
-  /**
-   * Acquire a delegated Fabric MCP token for the given user via
-   * MicrosoftTokenService (server-side MSAL cache).
-   */
   private async acquireDelegatedFabricToken(
     actorId: string,
     settings: ResolvedFabricSettings,
@@ -766,17 +863,6 @@ export class FabricService {
     }
   }
 
-  /**
-   * Resolves the token to use for a given MCP call.
-   *
-   * Precedence:
-   *   1. Explicit `accessToken` from the request — used as-is (endpoint-agnostic).
-   *   2. Hosted Fabric MCP (`api.fabric.microsoft.com/v1/mcp/powerbi`):
-   *      delegated user token via MicrosoftTokenService (MSAL).
-   *   3. Non-hosted / custom endpoint:
-   *      a. static token from env (PBI_ACCESS_TOKEN / FABRIC_MCP_ACCESS_TOKEN)
-   *      b. client-credentials token
-   */
   private async resolveAccessToken(
     orgId: string,
     actorId: string,
@@ -1015,18 +1101,6 @@ export class FabricService {
   /* Connection status                                                       */
   /* ---------------------------------------------------------------------- */
 
-  /**
-   * Reports whether the current user can call the Fabric MCP endpoint right
-   * now.
-   *
-   * For the hosted Fabric MCP endpoint this method performs a **silent**
-   * token probe against MicrosoftTokenService. If the user has signed in
-   * with Microsoft and the Fabric scope was granted, `hasDefaultToken` is
-   * `true` and the frontend can sync tools without a manual paste.
-   *
-   * For custom endpoints, `hasDefaultToken` reflects the availability of a
-   * static token or client-credentials configuration.
-   */
   async getConnectionStatus(orgId: string, actorId: string, probe = true) {
     await this.ensureOrganization(orgId)
 
@@ -1077,20 +1151,11 @@ export class FabricService {
       configSource: settings.source,
       requiresDelegatedUserToken,
       hasServicePrincipal,
-
-      /**
-       * True when the backend can obtain a usable token **without** the user
-       * pasting one. For the hosted endpoint this means MSAL has a Fabric
-       * token cached for the current user.
-       */
       hasDefaultToken: requiresDelegatedUserToken
         ? hasDelegatedToken
         : hasStaticToken || hasServicePrincipal,
-
       hasAccessTokenConfigured: hasDelegatedToken || hasStaticToken,
-
       ...(delegatedTokenError ? { delegatedTokenError } : {}),
-
       pbiWorkspaceId: settings.pbiWorkspaceId,
       pbiDatasetId: settings.pbiDatasetId,
       semanticModelId: settings.pbiDatasetId,
