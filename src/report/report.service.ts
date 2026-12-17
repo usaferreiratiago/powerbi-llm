@@ -1,5 +1,13 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   FABRIC_SCHEMA_URLS,
   FabricBookmarkDefinition,
@@ -49,25 +57,225 @@ interface AiLayoutPlan {
 @Injectable()
 export class ReportService {
   private readonly logger = new Logger(ReportService.name);
+  private readonly tmdlCacheTtlMs: number;
+  private readonly aiCacheTtlMs: number;
+
+  constructor(
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: REPORT_TMDL_CACHE_TTL_MS (default 1800000 = 30 min). 0 disables.
+    // Env: REPORT_AI_CACHE_TTL_MS (default 600000 = 10 min). 0 disables.
+    this.tmdlCacheTtlMs = this.resolveTtl(
+      'REPORT_TMDL_CACHE_TTL_MS',
+      30 * 60_000,
+    );
+    this.aiCacheTtlMs = this.resolveTtl('REPORT_AI_CACHE_TTL_MS', 10 * 60_000);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveTtl(envKey: string, defaultMs: number): number {
+    const raw = this.config.get<string>(envKey);
+    if (!raw) return defaultMs;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return defaultMs;
+    return parsed;
+  }
+
+  private hashString(input: string): string {
+    return createHash('sha256').update(input).digest('hex').slice(0, 32);
+  }
+
+  /**
+   * Deterministic cache key for the TMDL parse result. Files are sorted by
+   * name first so the order of the input array doesn't affect the hash.
+   */
+  private tmdlCacheKey(
+    files: { fileName: string; content: string }[],
+  ): string {
+    const sorted = [...files].sort((a, b) =>
+      a.fileName.localeCompare(b.fileName),
+    );
+    const combined = sorted
+      .map((f) => `${f.fileName}\n${f.content}`)
+      .join('\n---\n');
+    return `report:tmdl-parse:${this.hashString(combined)}`;
+  }
+
+  /**
+   * Cache key for the AI plan. Includes the prompt, artifactType, and a hash
+   * of the parsed TMDL summary — so any change to the TMDL input invalidates
+   * the entry automatically.
+   */
+  private aiCacheKey(
+    prompt: string,
+    artifactType: 'dashboard' | 'report',
+    parsed: ParsedTmdlSummary,
+  ): string {
+    const parsedHash = this.hashString(JSON.stringify(parsed));
+    return `report:ai-plan:${this.hashString(`${prompt}|${artifactType}|${parsedHash}`)}`;
+  }
+
+  /**
+   * Cache-aside read of the TMDL parse result. Falls back to `parseTmdlFiles`
+   * on miss or cache failure — the report generation must never break because
+   * the cache is down.
+   */
+  private async getCachedTmdlParse(
+    files: { fileName: string; content: string }[],
+  ): Promise<ParsedTmdlSummary> {
+    if (files.length === 0) {
+      return { tables: [], measures: [], columns: [] };
+    }
+
+    const key = this.tmdlCacheKey(files);
+
+    if (this.tmdlCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<ParsedTmdlSummary>(key);
+        if (cached) {
+          this.logger.debug(`Cache HIT ${key}`);
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    this.logger.debug(`Cache MISS ${key} — parsing TMDL`);
+    const parsed = this.parseTmdlFiles(files);
+
+    if (this.tmdlCacheTtlMs > 0) {
+      try {
+        await this.cache.set(key, parsed, this.tmdlCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return parsed;
+  }
+
+  /**
+   * Cache-aside read of the AI layout plan.
+   *
+   * Returns `null` when:
+   *   - No OPENAI_API_KEY is configured (skip cache lookup — no point)
+   *   - The AI call failed (do not cache `null` — allow retry)
+   *
+   * Only successful plans are cached.
+   */
+  private async getCachedOrGenerateAiPlan(
+    prompt: string,
+    artifactType: 'dashboard' | 'report',
+    parsed: ParsedTmdlSummary,
+  ): Promise<AiLayoutPlan | null> {
+    const apiKey = process.env.OPENAI_API_KEY?.trim();
+    if (!apiKey) return null;
+
+    const key = this.aiCacheKey(prompt, artifactType, parsed);
+
+    if (this.aiCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<AiLayoutPlan>(key);
+        if (cached) {
+          this.logger.debug(`Cache HIT ${key}`);
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    this.logger.debug(`Cache MISS ${key} — calling AI`);
+    const plan = await this.tryGenerateAiPlan(prompt, artifactType, parsed);
+
+    // Only cache successful AI plans — never cache null (would keep failing).
+    if (plan && this.aiCacheTtlMs > 0) {
+      try {
+        await this.cache.set(key, plan, this.aiCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return plan;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Public invalidation hooks                                              */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Invalidate the cached parse for a specific set of TMDL files. Call this
+   * when you know the inputs have changed and want immediate propagation
+   * (instead of waiting for the 30-min TTL).
+   */
+  async invalidateTmdlCache(
+    files: { fileName: string; content: string }[],
+  ): Promise<void> {
+    if (files.length === 0) return;
+    const key = this.tmdlCacheKey(files);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Invalidate the cached AI plan for a specific (prompt, artifactType, parsed)
+   * combination. Useful when the underlying AI model changes and you want a
+   * fresh plan without waiting for the 10-min TTL.
+   */
+  async invalidateAiPlanCache(
+    prompt: string,
+    artifactType: 'dashboard' | 'report',
+    parsed: ParsedTmdlSummary,
+  ): Promise<void> {
+    const key = this.aiCacheKey(prompt, artifactType, parsed);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Main entry point                                                       */
+  /* ---------------------------------------------------------------------- */
 
   async generateLayout(
     dto: GenerateReportLayoutDto,
   ): Promise<GeneratedReportLayoutResponse> {
     const promptText = dto.prompt?.trim();
     if (!promptText) {
-      throw new BadRequestException('A prompt describing the dashboard or report is required.');
+      throw new BadRequestException(
+        'A prompt describing the dashboard or report is required.',
+      );
     }
 
     const artifactType: 'dashboard' | 'report' =
       dto.artifactType ?? this.inferArtifactType(promptText);
-    const parsed = this.parseTmdlFiles(dto.tmdlFiles ?? []);
+    const parsed = await this.getCachedTmdlParse(dto.tmdlFiles ?? []);
 
     let aiPlan: AiLayoutPlan | null = null;
     let aiUsed = false;
 
     if (dto.useAi) {
-      aiPlan = await this.tryGenerateAiPlan(promptText, artifactType, parsed);
-      aiUsed = Boolean(aiPlan && Array.isArray(aiPlan.pages) && aiPlan.pages.length > 0);
+      aiPlan = await this.getCachedOrGenerateAiPlan(
+        promptText,
+        artifactType,
+        parsed,
+      );
+      aiUsed = Boolean(
+        aiPlan && Array.isArray(aiPlan.pages) && aiPlan.pages.length > 0,
+      );
     }
 
     const reportName =
@@ -75,9 +283,10 @@ export class ReportService {
       dto.reportName?.trim() ||
       this.deriveReportName(promptText, artifactType, parsed);
 
-    const pages = aiUsed && aiPlan?.pages
-      ? this.buildPagesFromAiPlan(aiPlan.pages, parsed, artifactType)
-      : this.buildHeuristicPages(promptText, parsed, artifactType);
+    const pages =
+      aiUsed && aiPlan?.pages
+        ? this.buildPagesFromAiPlan(aiPlan.pages, parsed, artifactType)
+        : this.buildHeuristicPages(promptText, parsed, artifactType);
 
     const pageOrder = pages.map((p) => p.name);
     const activePageName = pageOrder[0] ?? 'ReportSection1';
@@ -128,6 +337,10 @@ export class ReportService {
       bookmarks,
     };
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Unchanged helpers (pure functions — no caching needed)                  */
+  /* ---------------------------------------------------------------------- */
 
   private inferArtifactType(prompt: string): 'dashboard' | 'report' {
     return /\bdashboard\b|\bkpi\b|\bexecutive\b|\boverview\b/i.test(prompt)
@@ -210,8 +423,11 @@ export class ReportService {
           flushObject();
           const eqIdx = measureMatch[1].indexOf('=');
           const namePart =
-            eqIdx >= 0 ? measureMatch[1].slice(0, eqIdx).trim() : measureMatch[1].trim();
-          const exprPart = eqIdx >= 0 ? measureMatch[1].slice(eqIdx + 1).trim() : '';
+            eqIdx >= 0
+              ? measureMatch[1].slice(0, eqIdx).trim()
+              : measureMatch[1].trim();
+          const exprPart =
+            eqIdx >= 0 ? measureMatch[1].slice(eqIdx + 1).trim() : '';
           currentObject = {
             kind: 'measure',
             name: this.unquote(namePart),
@@ -250,7 +466,10 @@ export class ReportService {
           continue;
         }
 
-        if (currentObject?.kind === 'measure' && !/^[a-zA-Z]+\s*:/.test(trimmed)) {
+        if (
+          currentObject?.kind === 'measure' &&
+          !/^[a-zA-Z]+\s*:/.test(trimmed)
+        ) {
           currentObject.expr.push(trimmed);
         }
       }
@@ -279,7 +498,14 @@ export class ReportService {
     const fallbackMeasures =
       parsed.measures.length > 0
         ? parsed.measures
-        : [{ name: 'Total Amount', table: defaultTable, expression: null, description: null }];
+        : [
+            {
+              name: 'Total Amount',
+              table: defaultTable,
+              expression: null,
+              description: null,
+            },
+          ];
 
     const dimensionCols = parsed.columns.filter((c) =>
       /date|month|year|region|country|category|segment|channel|customer|product|status|tier/i.test(
@@ -291,7 +517,14 @@ export class ReportService {
         ? dimensionCols
         : parsed.columns.length > 0
           ? parsed.columns
-          : [{ name: 'Category', table: defaultTable, dataType: 'string', description: null }];
+          : [
+              {
+                name: 'Category',
+                table: defaultTable,
+                dataType: 'string',
+                description: null,
+              },
+            ];
 
     const overviewContainers: FabricVisualContainer[] = [];
     let zOrder = 0;
@@ -355,10 +588,18 @@ export class ReportService {
         title: `${primaryMeasure.name} by ${primaryCategory.name}`,
         queryBindings: {
           measures: [
-            { table: primaryMeasure.table, field: primaryMeasure.name, role: 'value' },
+            {
+              table: primaryMeasure.table,
+              field: primaryMeasure.name,
+              role: 'value',
+            },
           ],
           categories: [
-            { table: primaryCategory.table, field: primaryCategory.name, role: 'axis' },
+            {
+              table: primaryCategory.table,
+              field: primaryCategory.name,
+              role: 'axis',
+            },
           ],
         },
       },
@@ -435,7 +676,8 @@ export class ReportService {
       {
         $schema: FABRIC_SCHEMA_URLS.page,
         name: 'ReportSection1',
-        displayName: artifactType === 'dashboard' ? 'Executive Overview' : 'Overview',
+        displayName:
+          artifactType === 'dashboard' ? 'Executive Overview' : 'Overview',
         width: 1280,
         height: 720,
         displayOption: 'FitToPage',
@@ -596,33 +838,36 @@ export class ReportService {
     const model = process.env.OPENAI_MODEL?.trim() || 'gpt-4.1-mini';
 
     try {
-      const response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+      const response = await fetch(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You design Microsoft Fabric report and dashboard layouts from TMDL semantic model metadata. Return strictly valid JSON with keys: reportName, summary, pages (array of { displayName, visuals: [{ title, visualType, table, measures, categories }] }). Allowed visualType values: card, kpi, lineChart, clusteredColumnChart, clusteredBarChart, tableEx.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  artifactType,
+                  prompt,
+                  tmdlMetadata: parsed,
+                }),
+              },
+            ],
+          }),
         },
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content:
-                'You design Microsoft Fabric report and dashboard layouts from TMDL semantic model metadata. Return strictly valid JSON with keys: reportName, summary, pages (array of { displayName, visuals: [{ title, visualType, table, measures, categories }] }). Allowed visualType values: card, kpi, lineChart, clusteredColumnChart, clusteredBarChart, tableEx.',
-            },
-            {
-              role: 'user',
-              content: JSON.stringify({
-                artifactType,
-                prompt,
-                tmdlMetadata: parsed,
-              }),
-            },
-          ],
-        }),
-      });
+      );
 
       if (!response.ok) return null;
       const data = (await response.json()) as {
