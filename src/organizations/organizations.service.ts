@@ -1,49 +1,156 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { AuditService } from '../audit/audit.service';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import type { Organization } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { AddMemberDto } from './dto/organization.dto';
+
+type MemberOrgRow = {
+  role: string;
+  organization: Organization;
+};
 
 @Injectable()
 export class OrganizationsService {
+  private readonly logger = new Logger(OrganizationsService.name);
+  private readonly mineCacheTtlMs: number;
+  private readonly orgCacheTtlMs: number;
+
   constructor(
     private readonly prisma: PrismaService,
-    private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: ORGS_MINE_CACHE_TTL_MS (default 60000 = 60s). 0 disables.
+    // Env: ORG_CACHE_TTL_MS (default 600000 = 10 min). 0 disables.
+    this.mineCacheTtlMs = this.resolveTtl('ORGS_MINE_CACHE_TTL_MS', 60_000);
+    this.orgCacheTtlMs = this.resolveTtl('ORG_CACHE_TTL_MS', 10 * 60_000);
+  }
 
-  listMine(userId: string) {
-    return this.prisma.membership.findMany({
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveTtl(envKey: string, defaultMs: number): number {
+    const raw = this.config.get<string>(envKey);
+    if (!raw) return defaultMs;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return defaultMs;
+    return parsed;
+  }
+
+  private mineCacheKey(userId: string): string {
+    return `orgs:mine:${userId}`;
+  }
+
+  private orgCacheKey(orgId: string): string {
+    return `orgs:byId:${orgId}`;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Read paths (cache-aside)                                               */
+  /* ---------------------------------------------------------------------- */
+
+  async listMine(userId: string): Promise<MemberOrgRow[]> {
+    if (this.mineCacheTtlMs > 0) {
+      const key = this.mineCacheKey(userId);
+      try {
+        const cached = await this.cache.get<MemberOrgRow[]>(key);
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (${cached.length} org${cached.length === 1 ? '' : 's'})`,
+          );
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`);
+    }
+
+    const items = await this.prisma.membership.findMany({
       where: { userId },
       select: { role: true, organization: true },
     });
+
+    if (this.mineCacheTtlMs > 0) {
+      const key = this.mineCacheKey(userId);
+      try {
+        await this.cache.set(key, items, this.mineCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return items;
   }
 
-  get(orgId: string) {
-    return this.prisma.organization.findUniqueOrThrow({ where: { id: orgId } });
+  async get(orgId: string): Promise<Organization> {
+    if (this.orgCacheTtlMs > 0) {
+      const key = this.orgCacheKey(orgId);
+      try {
+        const cached = await this.cache.get<Organization>(key);
+        if (cached) {
+          this.logger.debug(`Cache HIT ${key}`);
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`);
+    }
+
+    const org = await this.prisma.organization.findUniqueOrThrow({
+      where: { id: orgId },
+    });
+
+    if (this.orgCacheTtlMs > 0) {
+      const key = this.orgCacheKey(orgId);
+      try {
+        await this.cache.set(key, org, this.orgCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return org;
   }
 
-  members(orgId: string) {
-    return this.prisma.membership.findMany({
-      where: { organizationId: orgId },
-      select: { id: true, role: true, user: { select: { id: true, email: true, name: true } } },
-    });
+  /* ---------------------------------------------------------------------- */
+  /* Public invalidation hooks (for cross-module use)                       */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Invalidate the cached org list for a specific user. Call this from
+   * MembersService after `add`, `remove`, or `updateRole` to make the
+   * membership change visible immediately instead of waiting for the 60s TTL.
+   *
+   * Requires `MembersModule` to import `OrganizationsModule` (with
+   * `exports: [OrganizationsService]`) — otherwise use TTL as eventual
+   * consistency.
+   */
+  async invalidateMineCache(userId: string): Promise<void> {
+    const key = this.mineCacheKey(userId);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
   }
 
-  async addMember(orgId: string, actorId: string, dto: AddMemberDto) {
-    if (dto.role === 'OWNER') throw new BadRequestException('Cannot assign OWNER via API');
-    const user = await this.prisma.user.findUnique({ where: { email: dto.email.toLowerCase() } });
-    if (!user) throw new NotFoundException('User not found (invitations are a later feature)');
-    const exists = await this.prisma.membership.findUnique({
-      where: { userId_organizationId: { userId: user.id, organizationId: orgId } },
-    });
-    if (exists) throw new ConflictException('Already a member');
-    const m = await this.prisma.membership.create({
-      data: { userId: user.id, organizationId: orgId, role: dto.role },
-    });
-    await this.audit.record({
-      organizationId: orgId, actorId, action: 'member.add', entity: 'membership', entityId: m.id,
-      metadata: { email: user.email, role: dto.role },
-    });
-    return m;
+  /**
+   * Invalidate cached org data. No current write path in this service,
+   * but exposed for future org-update endpoints.
+   */
+  async invalidateOrgCache(orgId: string): Promise<void> {
+    const key = this.orgCacheKey(orgId);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
   }
 }
 /*
