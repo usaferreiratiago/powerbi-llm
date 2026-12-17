@@ -1,5 +1,15 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { Prisma } from '../generated/prisma/client';
+import type { Measure } from '../generated/prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -58,7 +68,9 @@ function buildMeasureCreateData(
   };
 }
 
-function buildMeasureUpdateData(parsed: ParsedTmdlMeasure): Prisma.MeasureUncheckedUpdateInput {
+function buildMeasureUpdateData(
+  parsed: ParsedTmdlMeasure,
+): Prisma.MeasureUncheckedUpdateInput {
   const enrichedDescription = buildDescriptionWithTmdlMeta(parsed);
   return {
     name: parsed.name,
@@ -72,10 +84,51 @@ function buildMeasureUpdateData(parsed: ParsedTmdlMeasure): Prisma.MeasureUnchec
 
 @Injectable()
 export class MeasuresService {
+  private readonly logger = new Logger(MeasuresService.name);
+  private readonly listCacheTtlMs: number;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: MEASURES_LIST_CACHE_TTL_MS (default 300000 = 5 min). 0 disables caching.
+    this.listCacheTtlMs = this.resolveListCacheTtl();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveListCacheTtl(): number {
+    const raw = this.config.get<string>('MEASURES_LIST_CACHE_TTL_MS');
+    if (!raw) return 5 * 60 * 1000;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000;
+    return parsed;
+  }
+
+  private listCacheKey(orgId: string, modelId: string): string {
+    return `measures:list:${orgId}:${modelId}`;
+  }
+
+  private async invalidateListCache(
+    orgId: string,
+    modelId: string,
+  ): Promise<void> {
+    const key = this.listCacheKey(orgId, modelId);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Guards (unchanged — must stay direct)                                  */
+  /* ---------------------------------------------------------------------- */
 
   private async assertModel(orgId: string, modelId: string) {
     const m = await this.prisma.semanticModel.findFirst({
@@ -97,16 +150,58 @@ export class MeasuresService {
     return m;
   }
 
-  async list(orgId: string, modelId: string) {
+  /* ---------------------------------------------------------------------- */
+  /* Read path (cache-aware)                                                */
+  /* ---------------------------------------------------------------------- */
+
+  async list(orgId: string, modelId: string): Promise<Measure[]> {
     await this.assertModel(orgId, modelId);
-    return this.prisma.measure.findMany({
+
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId, modelId);
+      try {
+        const cached = await this.cache.get<Measure[]>(key);
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (${cached.length} measure${cached.length === 1 ? '' : 's'})`,
+          );
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`);
+    }
+
+    const items = await this.prisma.measure.findMany({
       where: { semanticModelId: modelId, organizationId: orgId },
       orderBy: { name: 'asc' },
     });
+
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId, modelId);
+      try {
+        await this.cache.set(key, items, this.listCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return items;
   }
 
-  async create(orgId: string, actorId: string, modelId: string, dto: CreateMeasureDto) {
+  /* ---------------------------------------------------------------------- */
+  /* Write path (invalidates list cache after DB commit)                    */
+  /* ---------------------------------------------------------------------- */
+
+  async create(
+    orgId: string,
+    actorId: string,
+    modelId: string,
+    dto: CreateMeasureDto,
+  ): Promise<Measure> {
     await this.assertModel(orgId, modelId);
+
     const m = await this.prisma.measure.create({
       data: {
         organizationId: orgId,
@@ -118,6 +213,9 @@ export class MeasuresService {
         synonyms: dto.synonyms ?? [],
       },
     });
+
+    await this.invalidateListCache(orgId, modelId);
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -125,6 +223,7 @@ export class MeasuresService {
       entity: 'measure',
       entityId: m.id,
     });
+
     return m;
   }
 
@@ -151,10 +250,11 @@ export class MeasuresService {
     const overwriteExisting = dto.overwriteExisting ?? true;
     const parsedTable = parseMeasureTmdl(rawContent, expectedTable);
 
-    const existingMeasures: ExistingMeasureRecord[] = await this.prisma.measure.findMany({
-      where: { semanticModelId: modelId, organizationId: orgId },
-      select: { id: true, name: true },
-    });
+    const existingMeasures: ExistingMeasureRecord[] =
+      await this.prisma.measure.findMany({
+        where: { semanticModelId: modelId, organizationId: orgId },
+        select: { id: true, name: true },
+      });
 
     const byName = new Map<string, ExistingMeasureRecord>(
       existingMeasures.map((item) => [item.name.toLowerCase(), item]),
@@ -166,7 +266,8 @@ export class MeasuresService {
     let skippedCount = 0;
 
     await this.prisma.$transaction(async (tx: PrismaTx) => {
-      const measureDelegate = (tx as unknown as { measure: MeasureDelegate }).measure;
+      const measureDelegate = (tx as unknown as { measure: MeasureDelegate })
+        .measure;
 
       for (const parsed of parsedTable.measures) {
         const matched = byName.get(parsed.name.toLowerCase());
@@ -195,6 +296,11 @@ export class MeasuresService {
       }
     });
 
+    // Invalidate AFTER the transaction commits — a rolled-back transaction
+    // leaves the DB unchanged, so cache is still valid; invalidation happens
+    // only after a successful commit.
+    await this.invalidateListCache(orgId, modelId);
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -213,14 +319,23 @@ export class MeasuresService {
     };
   }
 
-  async update(orgId: string, actorId: string, modelId: string, id: string, dto: UpdateMeasureDto) {
+  async update(
+    orgId: string,
+    actorId: string,
+    modelId: string,
+    id: string,
+    dto: UpdateMeasureDto,
+  ): Promise<Measure> {
     await this.getOwned(orgId, modelId, id);
+
     const m = await this.prisma.measure.update({
       where: { id },
       data: {
         ...(dto.name !== undefined ? { name: dto.name } : {}),
         ...(dto.expression !== undefined ? { expression: dto.expression } : {}),
-        ...(dto.description !== undefined ? { description: dto.description } : {}),
+        ...(dto.description !== undefined
+          ? { description: dto.description }
+          : {}),
         ...(dto.businessDefinition !== undefined
           ? { businessDefinition: dto.businessDefinition }
           : {}),
@@ -228,6 +343,9 @@ export class MeasuresService {
         approved: false,
       },
     });
+
+    await this.invalidateListCache(orgId, modelId);
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -235,6 +353,7 @@ export class MeasuresService {
       entity: 'measure',
       entityId: id,
     });
+
     return m;
   }
 
@@ -244,12 +363,16 @@ export class MeasuresService {
     modelId: string,
     id: string,
     approved: boolean,
-  ) {
+  ): Promise<Measure> {
     await this.getOwned(orgId, modelId, id);
+
     const m = await this.prisma.measure.update({
       where: { id },
       data: { approved },
     });
+
+    await this.invalidateListCache(orgId, modelId);
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -257,12 +380,22 @@ export class MeasuresService {
       entity: 'measure',
       entityId: id,
     });
+
     return m;
   }
 
-  async remove(orgId: string, actorId: string, modelId: string, id: string) {
+  async remove(
+    orgId: string,
+    actorId: string,
+    modelId: string,
+    id: string,
+  ): Promise<void> {
     await this.getOwned(orgId, modelId, id);
+
     await this.prisma.measure.delete({ where: { id } });
+
+    await this.invalidateListCache(orgId, modelId);
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
