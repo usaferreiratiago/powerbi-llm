@@ -96,7 +96,7 @@ export class MeasuresImprovedAiService {
     try {
       const key = this.versionKey(orgId);
       const current = (await this.cache.get<number>(key)) ?? 1;
-      // 1-year TTL so the counter outlives any list/tmdl entries referencing
+      // 24-hours TTL so the counter outlives any list/tmdl entries referencing
       // older versions. If it expires, next read resets to 1 and old entries
       // expire via their own TTL.
       await this.cache.set(key, current + 1, 24 * 60 * 60 * 1000);
