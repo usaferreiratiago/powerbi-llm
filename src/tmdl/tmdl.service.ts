@@ -1,11 +1,21 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
+import { createHash } from 'node:crypto'
 import { AiService } from '../ai/ai.service'
 import { AuditService } from '../audit/audit.service'
-import type { GlossaryTerm, Prisma } from '../generated/prisma/client'
+import type {
+  GlossaryTerm,
+  Prisma,
+  TmdlDocument,
+} from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
 import { CreateTmdlDto, EnrichTmdlDto, UpdateTmdlDto } from './dto/tmdl.dto'
 
@@ -36,11 +46,119 @@ type CandidateGlossaryTerm = {
 
 @Injectable()
 export class TmdlService {
+  private readonly logger = new Logger(TmdlService.name)
+  private readonly listCacheTtlMs: number
+  private readonly getCacheTtlMs: number
+  private readonly aiCacheTtlMs: number
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly aiService: AiService,
     private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: TMDL_LIST_CACHE_TTL_MS       (default 300000 = 5 min). 0 disables.
+    // Env: TMDL_GET_CACHE_TTL_MS        (default 600000 = 10 min). 0 disables.
+    // Env: TMDL_AI_ENRICH_CACHE_TTL_MS  (default 1800000 = 30 min). 0 disables.
+    this.listCacheTtlMs = this.resolveTtl('TMDL_LIST_CACHE_TTL_MS', 5 * 60_000)
+    this.getCacheTtlMs = this.resolveTtl('TMDL_GET_CACHE_TTL_MS', 10 * 60_000)
+    this.aiCacheTtlMs = this.resolveTtl(
+      'TMDL_AI_ENRICH_CACHE_TTL_MS',
+      30 * 60_000,
+    )
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveTtl(envKey: string, defaultMs: number): number {
+    const raw = this.config.get<string>(envKey)
+    if (!raw) return defaultMs
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) return defaultMs
+    return parsed
+  }
+
+  private listCacheKey(orgId: string): string {
+    return `tmdl:list:${orgId}`
+  }
+
+  private getCacheKey(orgId: string, id: string): string {
+    return `tmdl:get:${orgId}:${id}`
+  }
+
+  private glossaryCacheKey(orgId: string): string {
+    // Matches GlossaryService's key — shared cache entry across both services
+    return `glossary:terms:${orgId}`
+  }
+
+  private aiCacheKey(
+    rawContent: string,
+    instructions: string | undefined,
+    provider: string | undefined,
+    model: string | undefined,
+    glossary: GlossaryEntry[],
+  ): string {
+    const glossaryHash = createHash('sha256')
+      .update(
+        JSON.stringify(
+          glossary.map((g) => ({ term: g.term, definition: g.definition })),
+        ),
+      )
+      .digest('hex')
+      .slice(0, 16)
+
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          rawContent,
+          instructions: instructions ?? null,
+          provider: provider ?? null,
+          model: model ?? null,
+          glossaryHash,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 32)
+
+    return `tmdl:ai-enrich:${hash}`
+  }
+
+  private async invalidateListCache(orgId: string): Promise<void> {
+    const key = this.listCacheKey(orgId)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated cache ${key}`)
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`)
+    }
+  }
+
+  private async invalidateGetCache(orgId: string, id: string): Promise<void> {
+    const key = this.getCacheKey(orgId, id)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated cache ${key}`)
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`)
+    }
+  }
+
+  private async invalidateGlossaryCache(orgId: string): Promise<void> {
+    const key = this.glossaryCacheKey(orgId)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated shared glossary cache ${key}`)
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`)
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Unchanged helpers                                                      */
+  /* ---------------------------------------------------------------------- */
 
   private extractTableName(rawContent: string): string | null {
     const match = rawContent.match(/^\s*table\s+('[^']+'|\S+)/im)
@@ -96,6 +214,8 @@ export class TmdlService {
   }
 
   private async loadGlossaryEntries(orgId: string): Promise<GlossaryEntry[]> {
+    // Direct DB read — enrichment is rare (AI call dominates), and we want
+    // the freshest glossary for AI context + term matching.
     const rows: GlossaryTerm[] = await this.prisma.glossaryTerm.findMany({
       where: { organizationId: orgId },
       orderBy: { term: 'asc' },
@@ -158,6 +278,20 @@ export class TmdlService {
     }
   }
 
+  /* ---------------------------------------------------------------------- */
+  /* AI enrichment (cache-aware)                                            */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Generates the AI enrichment plan, or returns a cached one.
+   *
+   * Only successful (non-empty) plans are cached — a failed AI call returns
+   * `{}` and would keep failing if cached. The cache key includes a hash of
+   * the glossary, so adding/changing glossary terms invalidates the plan and
+   * forces a fresh AI call on the next enrich.
+   *
+   * Skips cache lookup entirely when `useAi === false` — no AI call, no cache.
+   */
   private async generateAiEnrichment(
     orgId: string,
     actorId: string,
@@ -169,6 +303,30 @@ export class TmdlService {
       return {}
     }
 
+    const cacheKey = this.aiCacheKey(
+      rawContent,
+      dto.instructions,
+      dto.provider,
+      dto.model,
+      glossary,
+    )
+
+    // ---- Cache-aside read ----
+    if (this.aiCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<AiEnrichmentPayload>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`)
+      }
+      this.logger.debug(`Cache MISS ${cacheKey} — calling AI`)
+    }
+
+    // ---- Call AI ----
+    let aiPayload: AiEnrichmentPayload = {}
     try {
       const glossaryContext =
         glossary.length > 0
@@ -206,11 +364,34 @@ export class TmdlService {
         maxTokens: 2048,
       })
 
-      return this.parseAiJsonResponse(result.output)
-    } catch {
-      return {}
+      aiPayload = this.parseAiJsonResponse(result.output)
+    } catch (err) {
+      this.logger.warn(
+        `AI enrichment failed, using empty payload: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      aiPayload = {}
     }
+
+    // ---- Cache write (only successful/non-empty plans) ----
+    const hasContent =
+      Boolean(aiPayload.table) ||
+      Object.keys(aiPayload.measures ?? {}).length > 0 ||
+      Object.keys(aiPayload.columns ?? {}).length > 0
+
+    if (hasContent && this.aiCacheTtlMs > 0) {
+      try {
+        await this.cache.set(cacheKey, aiPayload, this.aiCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
+    return aiPayload
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Unchanged enrichment helpers                                           */
+  /* ---------------------------------------------------------------------- */
 
   private collectCandidateTerms(
     rawContent: string,
@@ -330,6 +511,10 @@ export class TmdlService {
         }),
       ),
     )
+
+    // Invalidate the shared glossary cache so the next GlossaryService.list()
+    // (and the next TmdlService.enrich()) sees the newly created terms.
+    await this.invalidateGlossaryCache(orgId)
 
     await this.audit.record({
       organizationId: orgId,
@@ -478,18 +663,19 @@ export class TmdlService {
     return output.join('\n')
   }
 
-  async list(orgId: string) {
-    await this.ensureOrganization(orgId)
+  /* ---------------------------------------------------------------------- */
+  /* Direct DB read — for mutations (bypasses cache)                        */
+  /* ---------------------------------------------------------------------- */
 
-    return this.prisma.tmdlDocument.findMany({
-      where: { organizationId: orgId },
-      orderBy: { updatedAt: 'desc' },
-    })
-  }
-
-  async getById(orgId: string, id: string) {
-    await this.ensureOrganization(orgId)
-
+  /**
+   * Direct DB read used by mutation methods (update, enrich, remove). Using
+   * the cached `getById` here could return a stale row after a concurrent
+   * write — the mutation would then act on outdated assumptions.
+   */
+  private async getDocDirect(
+    orgId: string,
+    id: string,
+  ): Promise<TmdlDocument> {
     const doc = await this.prisma.tmdlDocument.findFirst({
       where: { id, organizationId: orgId },
     })
@@ -501,7 +687,86 @@ export class TmdlService {
     return doc
   }
 
-  async create(orgId: string, actorId: string, dto: CreateTmdlDto) {
+  /* ---------------------------------------------------------------------- */
+  /* Read paths — cache-aside                                                */
+  /* ---------------------------------------------------------------------- */
+
+  async list(orgId: string): Promise<TmdlDocument[]> {
+    await this.ensureOrganization(orgId)
+
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId)
+      try {
+        const cached = await this.cache.get<TmdlDocument[]>(key)
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (${cached.length} doc${cached.length === 1 ? '' : 's'})`,
+          )
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`)
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`)
+    }
+
+    const items = await this.prisma.tmdlDocument.findMany({
+      where: { organizationId: orgId },
+      orderBy: { updatedAt: 'desc' },
+    })
+
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId)
+      try {
+        await this.cache.set(key, items, this.listCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`)
+      }
+    }
+
+    return items
+  }
+
+  async getById(orgId: string, id: string): Promise<TmdlDocument> {
+    await this.ensureOrganization(orgId)
+
+    if (this.getCacheTtlMs > 0) {
+      const key = this.getCacheKey(orgId, id)
+      try {
+        const cached = await this.cache.get<TmdlDocument>(key)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${key}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`)
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`)
+    }
+
+    const doc = await this.getDocDirect(orgId, id)
+
+    if (this.getCacheTtlMs > 0) {
+      const key = this.getCacheKey(orgId, id)
+      try {
+        await this.cache.set(key, doc, this.getCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`)
+      }
+    }
+
+    return doc
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Write paths — mutations + cache invalidation                           */
+  /* ---------------------------------------------------------------------- */
+
+  async create(
+    orgId: string,
+    actorId: string,
+    dto: CreateTmdlDto,
+  ): Promise<TmdlDocument> {
     await this.ensureOrganization(orgId)
 
     const name = dto.name.trim()
@@ -539,6 +804,8 @@ export class TmdlService {
       },
     })
 
+    await this.invalidateListCache(orgId)
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -559,8 +826,9 @@ export class TmdlService {
     id: string,
     actorId: string,
     dto: UpdateTmdlDto,
-  ) {
-    const existing = await this.getById(orgId, id)
+  ): Promise<TmdlDocument> {
+    // Direct DB read for the guard — see getDocDirect docblock
+    const existing = await this.getDocDirect(orgId, id)
 
     const nextName = dto.name ? dto.name.trim() : existing.name
     const nextRawContent = dto.rawContent
@@ -584,6 +852,11 @@ export class TmdlService {
       },
     })
 
+    await Promise.all([
+      this.invalidateListCache(orgId),
+      this.invalidateGetCache(orgId, id),
+    ])
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -605,7 +878,8 @@ export class TmdlService {
     actorId: string,
     dto: EnrichTmdlDto,
   ) {
-    const doc = await this.getById(orgId, id)
+    // Direct DB read — enrichment depends on the latest rawContent
+    const doc = await this.getDocDirect(orgId, id)
     const existingGlossary = await this.loadGlossaryEntries(orgId)
     const useAi = dto.useAi !== false
     const syncToGlossary = dto.syncToGlossary !== false
@@ -661,6 +935,11 @@ export class TmdlService {
       },
     })
 
+    await Promise.all([
+      this.invalidateListCache(orgId),
+      this.invalidateGetCache(orgId, id),
+    ])
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -692,12 +971,17 @@ export class TmdlService {
     }
   }
 
-  async remove(orgId: string, id: string, actorId: string) {
-    const existing = await this.getById(orgId, id)
+  async remove(orgId: string, id: string, actorId: string): Promise<void> {
+    const existing = await this.getDocDirect(orgId, id)
 
     await this.prisma.tmdlDocument.delete({
       where: { id: existing.id },
     })
+
+    await Promise.all([
+      this.invalidateListCache(orgId),
+      this.invalidateGetCache(orgId, id),
+    ])
 
     await this.audit.record({
       organizationId: orgId,
@@ -711,7 +995,6 @@ export class TmdlService {
     })
   }
 }
-
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1
