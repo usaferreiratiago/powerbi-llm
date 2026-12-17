@@ -1,10 +1,14 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateGoldenQuestionDto,
@@ -45,8 +49,46 @@ type GoldenQuestionRow = {
 @Injectable()
 export class GoldenQuestionsService {
   private readonly logger = new Logger(GoldenQuestionsService.name);
+  private readonly listCacheTtlMs: number;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: GOLDENQ_LIST_CACHE_TTL_MS (default 300000 = 5 min). 0 disables caching.
+    this.listCacheTtlMs = this.resolveListCacheTtl();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveListCacheTtl(): number {
+    const raw = this.config.get<string>('GOLDENQ_LIST_CACHE_TTL_MS');
+    if (!raw) return 5 * 60 * 1000;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000;
+    return parsed;
+  }
+
+  private listCacheKey(orgId: string): string {
+    return `goldenq:list:${orgId}`;
+  }
+
+  private async invalidateListCache(orgId: string): Promise<void> {
+    const key = this.listCacheKey(orgId);
+    try {
+      await this.cache.del(key);
+      this.logger.debug(`Invalidated cache ${key}`);
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Read path                                                              */
+  /* ---------------------------------------------------------------------- */
 
   async list(
     organizationId: string,
@@ -55,31 +97,80 @@ export class GoldenQuestionsService {
     await this.ensureOrganizationExists(organizationId);
 
     const shouldSeed = query?.seedDefaults ?? true;
-    if (shouldSeed) {
-      await this.seedFromCsvContent(
-        organizationId,
-        DEFAULT_GOLDEN_QUESTIONS_CSV,
-        undefined,
-        false,
-      );
+
+    // seedDefaults: false — bypass cache entirely. This is the rare path
+    // where the caller explicitly opts out of auto-seeding; the DB state
+    // as-is may legitimately differ from a previously cached seeded view.
+    if (!shouldSeed) {
+      const rows = (await this.prisma.goldenQuestion.findMany({
+        where: { organizationId },
+        orderBy: [{ createdAt: 'asc' }],
+      })) as GoldenQuestionRow[];
+      const records = rows.map((row) => this.mapRow(row));
+      return this.applyFilters(records, query);
     }
 
+    const key = this.listCacheKey(organizationId);
+
+    // Cache-aside read
+    if (this.listCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<GoldenQuestionRecord[]>(key);
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (${cached.length} question${cached.length === 1 ? '' : 's'})`,
+          );
+          return this.applyFilters(cached, query);
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`);
+    }
+
+    // Seeding is idempotent (only creates default questions that don't exist)
+    await this.seedFromCsvContent(
+      organizationId,
+      DEFAULT_GOLDEN_QUESTIONS_CSV,
+      undefined,
+      false,
+    );
+
     const rows = (await this.prisma.goldenQuestion.findMany({
-      where: {
-        organizationId,
-        ...(query?.category ? { category: query.category } : {}),
-        ...(query?.priority ? { priority: query.priority } : {}),
-      },
+      where: { organizationId },
       orderBy: [{ createdAt: 'asc' }],
     })) as GoldenQuestionRow[];
 
-    const records: GoldenQuestionRecord[] = rows.map((row: GoldenQuestionRow) =>
-      this.mapRow(row),
-    );
-    const search = query?.search?.trim().toLowerCase();
-    if (!search) return records;
+    const records = rows.map((row) => this.mapRow(row));
 
-    return records.filter((item: GoldenQuestionRecord) =>
+    if (this.listCacheTtlMs > 0) {
+      try {
+        await this.cache.set(key, records, this.listCacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return this.applyFilters(records, query);
+  }
+
+  private applyFilters(
+    records: GoldenQuestionRecord[],
+    query?: GoldenQuestionQueryDto,
+  ): GoldenQuestionRecord[] {
+    let filtered = records;
+
+    if (query?.category) {
+      filtered = filtered.filter((item) => item.category === query.category);
+    }
+    if (query?.priority) {
+      filtered = filtered.filter((item) => item.priority === query.priority);
+    }
+
+    const search = query?.search?.trim().toLowerCase();
+    if (!search) return filtered;
+
+    return filtered.filter((item) =>
       [
         item.question,
         item.category,
@@ -99,14 +190,49 @@ export class GoldenQuestionsService {
     id: string,
   ): Promise<GoldenQuestionRecord> {
     await this.ensureOrganizationExists(organizationId);
-    const row = (await this.prisma.goldenQuestion.findFirst({
-      where: { id, organizationId },
-    })) as GoldenQuestionRow | null;
+
+    // Try cached list first (read-only; no seeding side effect)
+    const key = this.listCacheKey(organizationId);
+    if (this.listCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<GoldenQuestionRecord[]>(key);
+        if (cached) {
+          const found = cached.find((q) => q.id === id);
+          if (found) {
+            this.logger.debug(`Cache HIT ${key} for id=${id}`);
+            return found;
+          }
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    // Fallback: direct DB read (cache miss, or ID not in cached list)
+    const row = await this.findRowDirect(organizationId, id);
     if (!row) {
       throw new NotFoundException(`Golden question "${id}" was not found.`);
     }
     return this.mapRow(row);
   }
+
+  /**
+   * Direct DB read used by mutation methods. Bypasses cache to guarantee the
+   * "existing" snapshot reflects the current DB state — critical for
+   * partial-update merges and conflict checks.
+   */
+  private async findRowDirect(
+    organizationId: string,
+    id: string,
+  ): Promise<GoldenQuestionRow | null> {
+    return (await this.prisma.goldenQuestion.findFirst({
+      where: { id, organizationId },
+    })) as GoldenQuestionRow | null;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Write path                                                             */
+  /* ---------------------------------------------------------------------- */
 
   async create(
     organizationId: string,
@@ -150,6 +276,8 @@ export class GoldenQuestionsService {
       },
     })) as GoldenQuestionRow;
 
+    await this.invalidateListCache(organizationId);
+
     await this.writeAuditLog(
       organizationId,
       actorId,
@@ -167,7 +295,15 @@ export class GoldenQuestionsService {
     dto: UpdateGoldenQuestionDto,
     actorId?: string,
   ): Promise<GoldenQuestionRecord> {
-    const existing = await this.getById(organizationId, id);
+    await this.ensureOrganizationExists(organizationId);
+
+    // Direct DB read — do NOT use getById (which may serve a stale cached
+    // row). The `existing.question` value drives the conflict-check skip
+    // condition below; a stale value could silently bypass the check.
+    const existing = await this.findRowDirect(organizationId, id);
+    if (!existing) {
+      throw new NotFoundException(`Golden question "${id}" was not found.`);
+    }
 
     const nextQuestion =
       dto.question !== undefined ? dto.question.trim() : existing.question;
@@ -216,6 +352,8 @@ export class GoldenQuestionsService {
       },
     })) as GoldenQuestionRow;
 
+    await this.invalidateListCache(organizationId);
+
     await this.writeAuditLog(
       organizationId,
       actorId,
@@ -232,8 +370,16 @@ export class GoldenQuestionsService {
     id: string,
     actorId?: string,
   ): Promise<void> {
-    const existing = await this.getById(organizationId, id);
+    await this.ensureOrganizationExists(organizationId);
+
+    const existing = await this.findRowDirect(organizationId, id);
+    if (!existing) {
+      throw new NotFoundException(`Golden question "${id}" was not found.`);
+    }
+
     await this.prisma.goldenQuestion.delete({ where: { id } });
+
+    await this.invalidateListCache(organizationId);
 
     await this.writeAuditLog(
       organizationId,
@@ -257,6 +403,8 @@ export class GoldenQuestionsService {
       true,
     );
 
+    await this.invalidateListCache(organizationId);
+
     await this.writeAuditLog(
       organizationId,
       actorId,
@@ -274,7 +422,15 @@ export class GoldenQuestionsService {
     dto: EvaluateGoldenQuestionDto,
     actorId?: string,
   ): Promise<GoldenQuestionRecord> {
-    const questionRecord = await this.getById(organizationId, id);
+    await this.ensureOrganizationExists(organizationId);
+
+    // Direct DB read — the AI evaluation is expensive; correctness (using
+    // the current question text) matters more than the ~5ms DB read cost.
+    const existingRow = await this.findRowDirect(organizationId, id);
+    if (!existingRow) {
+      throw new NotFoundException(`Golden question "${id}" was not found.`);
+    }
+    const questionRecord = this.mapRow(existingRow);
 
     const [glossaryTerms, measures, tmdlDocs, activeAiConfig] =
       (await Promise.all([
@@ -300,7 +456,12 @@ export class GoldenQuestionsService {
         { term: string; definition: string }[],
         { name: string; expression: string }[],
         { tableName: string | null; name: string }[],
-        { provider: string; model: string; keyHint: string | null; temperature: number } | null,
+        {
+          provider: string;
+          model: string;
+          keyHint: string | null;
+          temperature: number;
+        } | null,
       ];
 
     const contextSummary = [
@@ -309,17 +470,17 @@ export class GoldenQuestionsService {
       `Expected Answer Hint: ${questionRecord.expectedAnswerHint || 'None'}`,
       glossaryTerms.length > 0
         ? `Glossary Terms: ${glossaryTerms
-            .map((g: { term: string; definition: string }) => `${g.term} (${g.definition})`)
+            .map((g) => `${g.term} (${g.definition})`)
             .join('; ')}`
         : null,
       measures.length > 0
         ? `Semantic Measures: ${measures
-            .map((m: { name: string; expression: string }) => `${m.name} = ${m.expression}`)
+            .map((m) => `${m.name} = ${m.expression}`)
             .join(' | ')}`
         : null,
       tmdlDocs.length > 0
         ? `TMDL Tables: ${tmdlDocs
-            .map((d: { tableName: string | null; name: string }) => d.tableName || d.name)
+            .map((d) => d.tableName || d.name)
             .join(', ')}`
         : null,
       dto.additionalContext ? `Extra Context: ${dto.additionalContext}` : null,
@@ -349,7 +510,10 @@ export class GoldenQuestionsService {
     }
 
     if (!answerText) {
-      answerText = this.buildHeuristicEvaluation(questionRecord, contextSummary);
+      answerText = this.buildHeuristicEvaluation(
+        questionRecord,
+        contextSummary,
+      );
     }
 
     const updated = (await this.prisma.goldenQuestion.update({
@@ -361,6 +525,8 @@ export class GoldenQuestionsService {
       },
     })) as GoldenQuestionRow;
 
+    await this.invalidateListCache(organizationId);
+
     await this.writeAuditLog(
       organizationId,
       actorId,
@@ -371,6 +537,10 @@ export class GoldenQuestionsService {
 
     return this.mapRow(updated);
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Unchanged helpers                                                      */
+  /* ---------------------------------------------------------------------- */
 
   private async tryOpenAiAnswer(
     question: string,
@@ -598,7 +768,9 @@ export class GoldenQuestionsService {
     return 'MEDIUM';
   }
 
-  private async ensureOrganizationExists(organizationId: string): Promise<void> {
+  private async ensureOrganizationExists(
+    organizationId: string,
+  ): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: organizationId },
       select: { id: true },
