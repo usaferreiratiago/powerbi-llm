@@ -1,4 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import {
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
+import { createHash } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
 import type { TmdlDocument } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
@@ -79,10 +88,99 @@ type ZipEntry = {
 
 @Injectable()
 export class DashboardService {
+  private readonly logger = new Logger(DashboardService.name)
+  private readonly summaryCacheTtlMs: number
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: DASHBOARD_SUMMARY_CACHE_TTL_MS (default 60000 = 60s). 0 disables.
+    this.summaryCacheTtlMs = this.resolveSummaryCacheTtl()
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveSummaryCacheTtl(): number {
+    const raw = this.config.get<string>('DASHBOARD_SUMMARY_CACHE_TTL_MS')
+    if (!raw) return 60 * 1000
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) return 60 * 1000
+    return parsed
+  }
+
+  private versionKey(orgId: string): string {
+    return `dashboard:summary:version:${orgId}`
+  }
+
+  private async getVersion(orgId: string): Promise<number> {
+    try {
+      const v = await this.cache.get<number>(this.versionKey(orgId))
+      return typeof v === 'number' ? v : 1
+    } catch {
+      return 1
+    }
+  }
+
+  private async bumpVersion(orgId: string): Promise<void> {
+    try {
+      const key = this.versionKey(orgId)
+      const current = (await this.cache.get<number>(key)) ?? 1
+      // 1-year TTL so the counter outlives any summary entries that
+      // reference older versions. If it expires, the next read resets to 1
+      // and old entries expire via their own TTL.
+      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000)
+      this.logger.debug(
+        `Bumped dashboard summary version for ${orgId} to ${current + 1}`,
+      )
+    } catch (err) {
+      this.logger.warn(`Failed to bump summary version: ${String(err)}`)
+    }
+  }
+
+  private async buildSummaryCacheKey(
+    orgId: string,
+    query: DashboardQueryDto,
+  ): Promise<string> {
+    const weights = this.resolveWeights(query)
+    const normalized = {
+      semanticModelId: query.semanticModelId?.trim() || null,
+      status: query.status || 'all',
+      // Use normalized weights — 0.35/0.35/0.3 and 0.7/0.7/0.6 normalize
+      // to the same values and produce identical responses, so they share
+      // a cache entry.
+      completenessWeight: weights.completeness,
+      manualReviewWeight: weights.manualReview,
+      readinessWeight: weights.readiness,
+      // undefined and true both include objects → same cache entry
+      includeObjects: query.includeObjects !== false,
+    }
+    const hash = createHash('sha256')
+      .update(JSON.stringify(normalized))
+      .digest('hex')
+      .slice(0, 16)
+    const version = await this.getVersion(orgId)
+    return `dashboard:summary:${orgId}:v${version}:${hash}`
+  }
+
+  /**
+   * Public hook for cross-module invalidation. Call from TmdlModule /
+   * GlossaryModule after mutations to force immediate refresh of every
+   * cached summary combination for the organization.
+   *
+   * Without this call, eventual consistency is provided by the 60s TTL.
+   */
+  async invalidateSummaryCache(orgId: string): Promise<void> {
+    await this.bumpVersion(orgId)
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Existing helpers (unchanged)                                             */
+  /* ------------------------------------------------------------------------ */
 
   resolveArtifactFormat(
     dto?: Pick<ExportDashboardPbipDto, 'format' | 'artifactFormat' | 'target'>,
@@ -289,12 +387,35 @@ export class DashboardService {
     return 'MCP Ready'
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Read path (cache-aware)                                                  */
+  /* ------------------------------------------------------------------------ */
+
   async getSummary(
     orgId: string,
     query: DashboardQueryDto = {},
   ): Promise<DashboardSummaryResponse> {
+    // Always verify org existence — guard, not cacheable data.
     await this.ensureOrganization(orgId)
 
+    // ---- Cache-aside read ----
+    let cacheKey: string | null = null
+    if (this.summaryCacheTtlMs > 0) {
+      cacheKey = await this.buildSummaryCacheKey(orgId, query)
+      try {
+        const cached = await this.cache.get<DashboardSummaryResponse>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`)
+      }
+
+      this.logger.debug(`Cache MISS ${cacheKey} — loading from database`)
+    }
+
+    // ---- Compute from DB ----
     const whereClause: {
       organizationId: string
       semanticModelId?: string
@@ -417,14 +538,28 @@ export class DashboardService {
       response.objects = allObjects
     }
 
+    // ---- Cache write ----
+    if (this.summaryCacheTtlMs > 0 && cacheKey) {
+      try {
+        await this.cache.set(cacheKey, response, this.summaryCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
     return response
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Write path — not cached, benefits from cached getSummary internally      */
+  /* ------------------------------------------------------------------------ */
 
   async generateDefaultPbip(
     orgId: string,
     actorId: string,
     dto: ExportDashboardPbipDto = {},
   ): Promise<GeneratedPbipBundle> {
+    // Uses cached summary when the filter combination matches a prior query.
     const summary = await this.getSummary(orgId, {
       semanticModelId: dto.semanticModelId,
       completenessWeight: dto.completenessWeight,
@@ -712,6 +847,10 @@ export class DashboardService {
       summary,
     }
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* ZIP / PBIX builders (pure, unchanged)                                    */
+  /* ------------------------------------------------------------------------ */
 
   private createZipArchive(entries: ZipEntry[]): Buffer {
     const crcTable = new Uint32Array(256)
