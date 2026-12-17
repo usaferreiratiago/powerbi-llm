@@ -1,9 +1,16 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import { createHash } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
+import type { MeasuresImprovedAi } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateMeasuresImprovedAiDto,
@@ -39,7 +46,101 @@ export interface McpToolDefinition {
 
 @Injectable()
 export class MeasuresImprovedAiService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(MeasuresImprovedAiService.name);
+  private readonly listCacheTtlMs: number;
+  private readonly tmdlCacheTtlMs: number;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: MEASURESIMPROVED_LIST_CACHE_TTL_MS (default 300000 = 5 min). 0 disables.
+    // Env: MEASURESIMPROVED_TMDL_CACHE_TTL_MS (default 600000 = 10 min). 0 disables.
+    this.listCacheTtlMs = this.resolveTtl(
+      'MEASURESIMPROVED_LIST_CACHE_TTL_MS',
+      5 * 60 * 1000,
+    );
+    this.tmdlCacheTtlMs = this.resolveTtl(
+      'MEASURESIMPROVED_TMDL_CACHE_TTL_MS',
+      10 * 60 * 1000,
+    );
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveTtl(envKey: string, defaultMs: number): number {
+    const raw = this.config.get<string>(envKey);
+    if (!raw) return defaultMs;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return defaultMs;
+    return parsed;
+  }
+
+  private versionKey(orgId: string): string {
+    return `measuresimproved:version:${orgId}`;
+  }
+
+  private async getVersion(orgId: string): Promise<number> {
+    try {
+      const v = await this.cache.get<number>(this.versionKey(orgId));
+      return typeof v === 'number' ? v : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  private async bumpVersion(orgId: string): Promise<void> {
+    try {
+      const key = this.versionKey(orgId);
+      const current = (await this.cache.get<number>(key)) ?? 1;
+      // 1-year TTL so the counter outlives any list/tmdl entries referencing
+      // older versions. If it expires, next read resets to 1 and old entries
+      // expire via their own TTL.
+      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000);
+      this.logger.debug(
+        `Bumped measures-improved-ai version for ${orgId} to ${current + 1}`,
+      );
+    } catch (err) {
+      this.logger.warn(`Failed to bump version: ${String(err)}`);
+    }
+  }
+
+  private async buildListCacheKey(
+    orgId: string,
+    semanticModelId?: string,
+  ): Promise<string> {
+    const version = await this.getVersion(orgId);
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          semanticModelId: semanticModelId?.trim() || null,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    return `measuresimproved:list:${orgId}:v${version}:${hash}`;
+  }
+
+  private async buildTmdlCacheKey(
+    orgId: string,
+    semanticModelId: string | undefined,
+    approvedOnly: boolean,
+  ): Promise<string> {
+    const version = await this.getVersion(orgId);
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          semanticModelId: semanticModelId?.trim() || null,
+          approvedOnly: Boolean(approvedOnly),
+        }),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    return `measuresimproved:tmdl:${orgId}:v${version}:${hash}`;
+  }
 
   /* ------------------------------------------------------------------------ */
   /* MCP Protocol & Best-Practices DAX Engine                                 */
@@ -429,84 +530,92 @@ export class MeasuresImprovedAiService {
       findings: DaxRuleFinding[];
     }> = [];
 
-    for (let index = 0; index < sourceMeasures.length; index++) {
-      const measure = sourceMeasures[index];
-      const sourceExpression = measure.expression ?? '';
+    try {
+      for (let index = 0; index < sourceMeasures.length; index++) {
+        const measure = sourceMeasures[index];
+        const sourceExpression = measure.expression ?? '';
 
-      const analysis = this.analyzeAndImproveDaxExpression(
-        measure.name,
-        sourceExpression,
-      );
+        const analysis = this.analyzeAndImproveDaxExpression(
+          measure.name,
+          sourceExpression,
+        );
 
-      const combinedDescription = [
-        analysis.improvementsSummaryDescription,
-        measure.description ? `Original note: ${measure.description}` : null,
-      ]
-        .filter(Boolean)
-        .join(' — ');
+        const combinedDescription = [
+          analysis.improvementsSummaryDescription,
+          measure.description ? `Original note: ${measure.description}` : null,
+        ]
+          .filter(Boolean)
+          .join(' — ');
 
-      const synonymsValue = this.normalizeSynonymsArray(
-        measure.synonyms,
-      ) as Prisma.InputJsonValue;
+        const synonymsValue = this.normalizeSynonymsArray(
+          measure.synonyms,
+        ) as Prisma.InputJsonValue;
 
-      const existing = await this.prisma.measuresImprovedAi.findUnique({
-        where: {
-          semanticModelId_name: {
-            semanticModelId: measure.semanticModelId,
-            name: measure.name,
-          },
-        },
-      });
-
-      let savedRecord;
-      if (existing && dto.overwriteExisting === false) {
-        savedRecord = existing;
-      } else if (existing) {
-        savedRecord = await this.prisma.measuresImprovedAi.update({
-          where: { id: existing.id },
-          data: {
-            organizationId: measure.organizationId,
-            semanticModelId: measure.semanticModelId,
-            sourceMeasureId: measure.id,
-            name: measure.name,
-            expression: analysis.improvedExpression,
-            description: combinedDescription,
-            businessDefinition: measure.businessDefinition,
-            synonyms: synonymsValue,
-            approved: measure.approved,
-            improvementComparison: analysis.improvementComparison,
-            improvementPercentage: analysis.improvementPercentage,
+        const existing = await this.prisma.measuresImprovedAi.findUnique({
+          where: {
+            semanticModelId_name: {
+              semanticModelId: measure.semanticModelId,
+              name: measure.name,
+            },
           },
         });
-      } else {
-        savedRecord = await this.prisma.measuresImprovedAi.create({
-          data: {
-            organizationId: measure.organizationId,
-            semanticModelId: measure.semanticModelId,
-            sourceMeasureId: measure.id,
-            name: measure.name,
-            expression: analysis.improvedExpression,
-            description: combinedDescription,
-            businessDefinition: measure.businessDefinition,
-            synonyms: synonymsValue,
-            approved: measure.approved,
-            improvementComparison: analysis.improvementComparison,
-            improvementPercentage: analysis.improvementPercentage,
-          },
+
+        let savedRecord;
+        if (existing && dto.overwriteExisting === false) {
+          savedRecord = existing;
+        } else if (existing) {
+          savedRecord = await this.prisma.measuresImprovedAi.update({
+            where: { id: existing.id },
+            data: {
+              organizationId: measure.organizationId,
+              semanticModelId: measure.semanticModelId,
+              sourceMeasureId: measure.id,
+              name: measure.name,
+              expression: analysis.improvedExpression,
+              description: combinedDescription,
+              businessDefinition: measure.businessDefinition,
+              synonyms: synonymsValue,
+              approved: measure.approved,
+              improvementComparison: analysis.improvementComparison,
+              improvementPercentage: analysis.improvementPercentage,
+            },
+          });
+        } else {
+          savedRecord = await this.prisma.measuresImprovedAi.create({
+            data: {
+              organizationId: measure.organizationId,
+              semanticModelId: measure.semanticModelId,
+              sourceMeasureId: measure.id,
+              name: measure.name,
+              expression: analysis.improvedExpression,
+              description: combinedDescription,
+              businessDefinition: measure.businessDefinition,
+              synonyms: synonymsValue,
+              approved: measure.approved,
+              improvementComparison: analysis.improvementComparison,
+              improvementPercentage: analysis.improvementPercentage,
+            },
+          });
+        }
+
+        items.push({
+          sourceMeasureId: measure.id,
+          improvedRecordId: savedRecord.id,
+          name: savedRecord.name,
+          originalExpression: analysis.originalExpression,
+          expression: savedRecord.expression,
+          improvementPercentage: savedRecord.improvementPercentage,
+          description: savedRecord.description,
+          improvementComparison: savedRecord.improvementComparison,
+          findings: analysis.findings,
         });
       }
-
-      items.push({
-        sourceMeasureId: measure.id,
-        improvedRecordId: savedRecord.id,
-        name: savedRecord.name,
-        originalExpression: analysis.originalExpression,
-        expression: savedRecord.expression,
-        improvementPercentage: savedRecord.improvementPercentage,
-        description: savedRecord.description,
-        improvementComparison: savedRecord.improvementComparison,
-        findings: analysis.findings,
-      });
+    } finally {
+      // Bump version regardless of success/failure: on partial failure some
+      // records were already written to the DB, so the cache is stale. The
+      // bump forces the next find/export to hit the DB and see the actual
+      // (possibly partial) state.
+      await this.bumpVersion(dto.organizationId);
     }
 
     return {
@@ -582,6 +691,46 @@ export class MeasuresImprovedAiService {
       );
     }
 
+    const orgId = options.organizationId.trim();
+
+    if (this.tmdlCacheTtlMs === 0) {
+      return this.generateMeasureTmdl(options);
+    }
+
+    const cacheKey = await this.buildTmdlCacheKey(
+      orgId,
+      options.semanticModelId,
+      Boolean(options.approvedOnly),
+    );
+
+    try {
+      const cached = await this.cache.get<string>(cacheKey);
+      if (cached) {
+        this.logger.debug(`Cache HIT ${cacheKey}`);
+        return cached;
+      }
+    } catch (err) {
+      this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`);
+    }
+
+    this.logger.debug(`Cache MISS ${cacheKey} — generating TMDL`);
+
+    const tmdlContent = await this.generateMeasureTmdl(options);
+
+    try {
+      await this.cache.set(cacheKey, tmdlContent, this.tmdlCacheTtlMs);
+    } catch (err) {
+      this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`);
+    }
+
+    return tmdlContent;
+  }
+
+  private async generateMeasureTmdl(options: {
+    organizationId: string;
+    semanticModelId?: string;
+    approvedOnly?: boolean;
+  }): Promise<string> {
     const records = await this.prisma.measuresImprovedAi.findMany({
       where: {
         organizationId: options.organizationId,
@@ -651,24 +800,59 @@ export class MeasuresImprovedAiService {
   }
 
   /* ------------------------------------------------------------------------ */
-  /* CRUD Methods for MeasuresImprovedAi                                      */
+  /* CRUD Methods for MeasuresImprovedAi (cache-aware)                        */
   /* ------------------------------------------------------------------------ */
 
   async findAll(filters?: {
     organizationId?: string;
     semanticModelId?: string;
-  }) {
-    return this.prisma.measuresImprovedAi.findMany({
+  }): Promise<MeasuresImprovedAi[]> {
+    const orgId = filters?.organizationId?.trim();
+    const modelId = filters?.semanticModelId?.trim();
+
+    // Cache only when organizationId is provided — without it, we can't
+    // isolate per-tenant or invalidate via version. Direct DB read.
+    if (!orgId || this.listCacheTtlMs === 0) {
+      return this.prisma.measuresImprovedAi.findMany({
+        where: {
+          ...(orgId ? { organizationId: orgId } : {}),
+          ...(modelId ? { semanticModelId: modelId } : {}),
+        },
+        orderBy: [{ updatedAt: 'desc' }, { name: 'asc' }],
+      });
+    }
+
+    const cacheKey = await this.buildListCacheKey(orgId, modelId);
+
+    try {
+      const cached = await this.cache.get<MeasuresImprovedAi[]>(cacheKey);
+      if (cached) {
+        this.logger.debug(
+          `Cache HIT ${cacheKey} (${cached.length} record${cached.length === 1 ? '' : 's'})`,
+        );
+        return cached;
+      }
+    } catch (err) {
+      this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`);
+    }
+
+    this.logger.debug(`Cache MISS ${cacheKey} — loading from database`);
+
+    const items = await this.prisma.measuresImprovedAi.findMany({
       where: {
-        ...(filters?.organizationId
-          ? { organizationId: filters.organizationId }
-          : {}),
-        ...(filters?.semanticModelId
-          ? { semanticModelId: filters.semanticModelId }
-          : {}),
+        organizationId: orgId,
+        ...(modelId ? { semanticModelId: modelId } : {}),
       },
       orderBy: [{ updatedAt: 'desc' }, { name: 'asc' }],
     });
+
+    try {
+      await this.cache.set(cacheKey, items, this.listCacheTtlMs);
+    } catch (err) {
+      this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`);
+    }
+
+    return items;
   }
 
   async findOne(id: string) {
@@ -684,7 +868,7 @@ export class MeasuresImprovedAiService {
   }
 
   async create(dto: CreateMeasuresImprovedAiDto) {
-    return this.prisma.measuresImprovedAi.create({
+    const created = await this.prisma.measuresImprovedAi.create({
       data: {
         organizationId: dto.organizationId,
         semanticModelId: dto.semanticModelId,
@@ -701,11 +885,16 @@ export class MeasuresImprovedAiService {
         improvementPercentage: dto.improvementPercentage ?? 0,
       },
     });
+
+    await this.bumpVersion(dto.organizationId);
+
+    return created;
   }
 
   async update(id: string, dto: UpdateMeasuresImprovedAiDto) {
-    await this.findOne(id);
-    return this.prisma.measuresImprovedAi.update({
+    const existing = await this.findOne(id);
+
+    const updated = await this.prisma.measuresImprovedAi.update({
       where: { id },
       data: {
         ...(dto.name !== undefined ? { name: dto.name } : {}),
@@ -732,17 +921,24 @@ export class MeasuresImprovedAiService {
           : {}),
       },
     });
+
+    await this.bumpVersion(existing.organizationId);
+
+    return updated;
   }
 
   async remove(id: string) {
-    await this.findOne(id);
-    return this.prisma.measuresImprovedAi.delete({
+    const existing = await this.findOne(id);
+
+    const deleted = await this.prisma.measuresImprovedAi.delete({
       where: { id },
     });
+
+    await this.bumpVersion(existing.organizationId);
+
+    return deleted;
   }
 }
-
-
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
  * 18 15 6 5 18 18 5 9 18 1
