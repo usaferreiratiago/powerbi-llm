@@ -99,7 +99,7 @@ export class MeasuresImprovedAiService {
       // 1-year TTL so the counter outlives any list/tmdl entries referencing
       // older versions. If it expires, next read resets to 1 and old entries
       // expire via their own TTL.
-      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000);
+      await this.cache.set(key, current + 1, 24 * 60 * 60 * 1000);
       this.logger.debug(
         `Bumped measures-improved-ai version for ${orgId} to ${current + 1}`,
       );
