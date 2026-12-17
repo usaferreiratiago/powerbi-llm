@@ -169,7 +169,7 @@ export class ChatService {
       // Long TTL so the version counter outlives any list entries that
       // reference older versions. If it expires, the next read resets to 1
       // and old entries (with higher versions) expire via their own TTLs.
-      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000)
+      await this.cache.set(key, current + 1, 24 * 60 * 60 * 1000)
       this.logger.debug(`Bumped list version for ${orgId} to ${current + 1}`)
     } catch (err) {
       this.logger.warn(`Failed to bump list version: ${String(err)}`)

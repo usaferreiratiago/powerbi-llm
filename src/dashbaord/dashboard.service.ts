@@ -133,7 +133,7 @@ export class DashboardService {
       // 1-year TTL so the counter outlives any summary entries that
       // reference older versions. If it expires, the next read resets to 1
       // and old entries expire via their own TTL.
-      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000)
+      await this.cache.set(key, current + 1, 24 * 60 * 60 * 1000)
       this.logger.debug(
         `Bumped dashboard summary version for ${orgId} to ${current + 1}`,
       )
