@@ -1,4 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import {
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
+import { createHash } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
 import type {
   ChatMessage,
@@ -87,10 +96,257 @@ type SessionWithCount = ChatSession & {
 
 @Injectable()
 export class ChatService {
+  private readonly logger = new Logger(ChatService.name)
+  private readonly listCacheTtlMs: number
+  private readonly sessionDetailCacheTtlMs: number
+  private readonly tmdlDocsCacheTtlMs: number
+  private readonly glossaryCacheTtlMs: number
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Environment variables:
+    // - CHAT_LIST_CACHE_TTL_MS       (default 30000)   listSessions cache
+    // - CHAT_SESSION_CACHE_TTL_MS    (default 30000)   getSession cache
+    // - CHAT_TMDL_CACHE_TTL_MS       (default 300000)  TMDL docs cache in ask
+    // - CHAT_GLOSSARY_CACHE_TTL_MS   (default 600000)  glossary cache in ask
+    // A value of 0 disables that cache.
+    this.listCacheTtlMs = this.resolveTtl('CHAT_LIST_CACHE_TTL_MS', 30_000)
+    this.sessionDetailCacheTtlMs = this.resolveTtl(
+      'CHAT_SESSION_CACHE_TTL_MS',
+      30_000,
+    )
+    this.tmdlDocsCacheTtlMs = this.resolveTtl(
+      'CHAT_TMDL_CACHE_TTL_MS',
+      5 * 60 * 1000,
+    )
+    this.glossaryCacheTtlMs = this.resolveTtl(
+      'CHAT_GLOSSARY_CACHE_TTL_MS',
+      10 * 60 * 1000,
+    )
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveTtl(envKey: string, defaultMs: number): number {
+    const raw = this.config.get<string>(envKey)
+    if (!raw) return defaultMs
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) return defaultMs
+    return parsed
+  }
+
+  private hashFilters(filters: Record<string, unknown>): string {
+    return createHash('sha256')
+      .update(JSON.stringify(filters))
+      .digest('hex')
+      .slice(0, 16)
+  }
+
+  private sessionListVersionKey(orgId: string): string {
+    return `chat:sessions:version:${orgId}`
+  }
+
+  private async getSessionListVersion(orgId: string): Promise<number> {
+    try {
+      const v = await this.cache.get<number>(this.sessionListVersionKey(orgId))
+      return typeof v === 'number' ? v : 1
+    } catch (err) {
+      this.logger.warn(`Failed to read list version: ${String(err)}`)
+      return 1
+    }
+  }
+
+  private async bumpSessionListVersion(orgId: string): Promise<void> {
+    try {
+      const key = this.sessionListVersionKey(orgId)
+      const current = (await this.cache.get<number>(key)) ?? 1
+      // Long TTL so the version counter outlives any list entries that
+      // reference older versions. If it expires, the next read resets to 1
+      // and old entries (with higher versions) expire via their own TTLs.
+      await this.cache.set(key, current + 1, 365 * 24 * 60 * 60 * 1000)
+      this.logger.debug(`Bumped list version for ${orgId} to ${current + 1}`)
+    } catch (err) {
+      this.logger.warn(`Failed to bump list version: ${String(err)}`)
+    }
+  }
+
+  private sessionDetailKey(orgId: string, sessionId: string): string {
+    return `chat:session:${orgId}:${sessionId}`
+  }
+
+  private async invalidateSessionDetail(
+    orgId: string,
+    sessionId: string,
+  ): Promise<void> {
+    try {
+      await this.cache.del(this.sessionDetailKey(orgId, sessionId))
+      this.logger.debug(`Invalidated session detail cache for ${sessionId}`)
+    } catch (err) {
+      this.logger.warn(
+        `Failed to invalidate session detail cache: ${String(err)}`,
+      )
+    }
+  }
+
+  private tmdlDocsCacheKey(
+    orgId: string,
+    semanticModelId?: string,
+    status?: string,
+  ): string {
+    const hash = this.hashFilters({
+      semanticModelId: semanticModelId?.trim() || null,
+      status: status && status !== 'all' ? status.trim().toUpperCase() : null,
+    })
+    return `chat:tmdl-docs:${orgId}:${hash}`
+  }
+
+  private glossaryCacheKey(orgId: string): string {
+    return `chat:glossary:${orgId}`
+  }
+
+  /**
+   * Cache-aside read of TMDL documents for (org, semanticModelId?, status?).
+   *
+   * NOTE: cached payload includes rawContent and enrichedContent (up to
+   * 250KB each). Memory usage scales with document count. For large sets
+   * consider lowering CHAT_TMDL_CACHE_TTL_MS or raising CacheModule max.
+   * Date fields become strings after JSON round-trip; `ask` does not read
+   * them as Date objects, so this is safe today.
+   */
+  private async getCachedTmdlDocs(
+    orgId: string,
+    semanticModelId?: string,
+    status?: string,
+  ): Promise<TmdlDocument[]> {
+    const cacheKey = this.tmdlDocsCacheKey(orgId, semanticModelId, status)
+
+    if (this.tmdlDocsCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<TmdlDocument[]>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
+    this.logger.debug(
+      `Cache MISS ${cacheKey} — loading from database${
+        this.tmdlDocsCacheTtlMs === 0 ? ' (caching disabled)' : ''
+      }`,
+    )
+
+    const whereClause: Prisma.TmdlDocumentWhereInput = {
+      organizationId: orgId,
+    }
+    if (semanticModelId?.trim()) {
+      whereClause.semanticModelId = semanticModelId.trim()
+    }
+    if (status && status !== 'all') {
+      whereClause.status = status
+    }
+
+    const docs = await this.prisma.tmdlDocument.findMany({
+      where: whereClause,
+      orderBy: { updatedAt: 'desc' },
+    })
+
+    if (this.tmdlDocsCacheTtlMs > 0) {
+      try {
+        await this.cache.set(cacheKey, docs, this.tmdlDocsCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
+    return docs
+  }
+
+  /**
+   * Cache-aside read of glossary terms for an organization.
+   * Changes propagate via TTL (default 10 min). To force immediate
+   * propagation, GlossaryModule can call `invalidateGlossaryCache(orgId)`.
+   */
+  private async getCachedGlossary(orgId: string): Promise<GlossaryTerm[]> {
+    const cacheKey = this.glossaryCacheKey(orgId)
+
+    if (this.glossaryCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<GlossaryTerm[]>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
+    this.logger.debug(
+      `Cache MISS ${cacheKey} — loading from database${
+        this.glossaryCacheTtlMs === 0 ? ' (caching disabled)' : ''
+      }`,
+    )
+
+    const terms = await this.prisma.glossaryTerm.findMany({
+      where: { organizationId: orgId },
+      orderBy: { term: 'asc' },
+    })
+
+    if (this.glossaryCacheTtlMs > 0) {
+      try {
+        await this.cache.set(cacheKey, terms, this.glossaryCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`)
+      }
+    }
+
+    return terms
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Public cache invalidation (for cross-module coordination)                */
+  /* ------------------------------------------------------------------------ */
+
+  /** Call from GlossaryModule after glossary mutations. */
+  async invalidateGlossaryCache(orgId: string): Promise<void> {
+    try {
+      await this.cache.del(this.glossaryCacheKey(orgId))
+      this.logger.debug(`Invalidated glossary cache for ${orgId}`)
+    } catch (err) {
+      this.logger.warn(`Failed to invalidate glossary cache: ${String(err)}`)
+    }
+  }
+
+  /** Call from TmdlModule after TMDL mutations for a given (model, status). */
+  async invalidateTmdlDocsCache(
+    orgId: string,
+    semanticModelId?: string,
+    status?: string,
+  ): Promise<void> {
+    try {
+      await this.cache.del(
+        this.tmdlDocsCacheKey(orgId, semanticModelId, status),
+      )
+      this.logger.debug(
+        `Invalidated TMDL docs cache for ${orgId} (model=${semanticModelId ?? 'any'}, status=${status ?? 'any'})`,
+      )
+    } catch (err) {
+      this.logger.warn(`Failed to invalidate TMDL docs cache: ${String(err)}`)
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Existing helpers (unchanged)                                             */
+  /* ------------------------------------------------------------------------ */
 
   private async ensureOrganization(orgId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
@@ -226,10 +482,7 @@ export class ChatService {
     question: string,
     docText: string,
     objects: string[],
-  ): {
-    score: number
-    matchedObjects: string[]
-  } {
+  ): { score: number; matchedObjects: string[] } {
     const terms = question
       .toLowerCase()
       .split(/[^a-z0-9_à-ÿ]+/i)
@@ -324,11 +577,7 @@ export class ChatService {
   private async callGemini(
     prompt: string,
     model?: string,
-  ): Promise<{
-    provider: 'gemini'
-    model: string
-    text: string
-  } | null> {
+  ): Promise<{ provider: 'gemini'; model: string; text: string } | null> {
     const apiKey = process.env.GEMINI_API_KEY?.trim()
     if (!apiKey) return null
 
@@ -349,9 +598,7 @@ export class ChatService {
     }
 
     const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> }
-      }>
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
     }
     const text =
       data.candidates?.[0]?.content?.parts
@@ -366,11 +613,7 @@ export class ChatService {
   private async callClaude(
     prompt: string,
     model?: string,
-  ): Promise<{
-    provider: 'claude'
-    model: string
-    text: string
-  } | null> {
+  ): Promise<{ provider: 'claude'; model: string; text: string } | null> {
     const apiKey = process.env.ANTHROPIC_API_KEY?.trim()
     if (!apiKey) return null
 
@@ -414,11 +657,7 @@ export class ChatService {
   private async callOpenAi(
     prompt: string,
     model?: string,
-  ): Promise<{
-    provider: 'openai'
-    model: string
-    text: string
-  } | null> {
+  ): Promise<{ provider: 'openai'; model: string; text: string } | null> {
     const apiKey = process.env.OPENAI_API_KEY?.trim()
     if (!apiKey) return null
 
@@ -482,9 +721,9 @@ export class ChatService {
     return lines.join('\n')
   }
 
-  /* ---------------------------------------------------------------------- */
-  /* Multi-tenant Chat Session CRUD                                         */
-  /* ---------------------------------------------------------------------- */
+  /* ------------------------------------------------------------------------ */
+  /* Session CRUD (cache-aware)                                               */
+  /* ------------------------------------------------------------------------ */
 
   async createSession(
     orgId: string,
@@ -516,46 +755,71 @@ export class ChatService {
       action: 'chat.session.create',
       entity: 'chat_session',
       entityId: session.id,
-      metadata: {
-        semanticModelId: session.semanticModelId,
-      },
+      metadata: { semanticModelId: session.semanticModelId },
     })
+
+    await this.bumpSessionListVersion(orgId)
 
     return this.toSessionSummary(session)
   }
 
   async listSessions(
     orgId: string,
-    options?: {
-      userId?: string
-      semanticModelId?: string
-      limit?: number
-    },
+    options?: { userId?: string; semanticModelId?: string; limit?: number },
   ): Promise<ChatSessionSummary[]> {
     await this.ensureOrganization(orgId)
 
     const limit =
       options?.limit && options.limit > 0 ? Math.min(options.limit, 100) : 50
+    const userId = options?.userId?.trim()
+    const semanticModelId = options?.semanticModelId?.trim()
+
+    let cacheKey: string | null = null
+    if (this.listCacheTtlMs > 0) {
+      const version = await this.getSessionListVersion(orgId)
+      const filtersHash = this.hashFilters({
+        userId: userId ?? null,
+        semanticModelId: semanticModelId ?? null,
+        limit,
+      })
+      cacheKey = `chat:sessions:${orgId}:v${version}:${filtersHash}`
+
+      try {
+        const cached = await this.cache.get<ChatSessionSummary[]>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed: ${String(err)}`)
+      }
+
+      this.logger.debug(`Cache MISS ${cacheKey} — loading from database`)
+    }
 
     const sessions: SessionWithCount[] =
       await this.prisma.chatSession.findMany({
         where: {
           organizationId: orgId,
-          ...(options?.userId?.trim() ? { userId: options.userId.trim() } : {}),
-          ...(options?.semanticModelId?.trim()
-            ? { semanticModelId: options.semanticModelId.trim() }
-            : {}),
+          ...(userId ? { userId } : {}),
+          ...(semanticModelId ? { semanticModelId } : {}),
         },
-        include: {
-          _count: { select: { messages: true } },
-        },
+        include: { _count: { select: { messages: true } } },
         orderBy: [{ isPinned: 'desc' }, { updatedAt: 'desc' }],
         take: limit,
       })
 
-    return sessions.map((session: SessionWithCount) =>
-      this.toSessionSummary(session),
-    )
+    const result = sessions.map((s) => this.toSessionSummary(s))
+
+    if (this.listCacheTtlMs > 0 && cacheKey) {
+      try {
+        await this.cache.set(cacheKey, result, this.listCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed: ${String(err)}`)
+      }
+    }
+
+    return result
   }
 
   async getSession(
@@ -564,11 +828,24 @@ export class ChatService {
   ): Promise<ChatSessionDetail> {
     await this.ensureOrganization(orgId)
 
+    const cacheKey = this.sessionDetailKey(orgId, sessionId)
+
+    if (this.sessionDetailCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<ChatSessionDetail>(cacheKey)
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`)
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed: ${String(err)}`)
+      }
+
+      this.logger.debug(`Cache MISS ${cacheKey} — loading from database`)
+    }
+
     const session = await this.prisma.chatSession.findFirst({
-      where: {
-        id: sessionId,
-        organizationId: orgId,
-      },
+      where: { id: sessionId, organizationId: orgId },
       include: {
         _count: { select: { messages: true } },
         messages: {
@@ -584,12 +861,22 @@ export class ChatService {
       )
     }
 
-    return {
+    const result: ChatSessionDetail = {
       ...this.toSessionSummary(session),
       messages: session.messages.map((msg: ChatMessage) =>
         this.toMessageView(msg),
       ),
     }
+
+    if (this.sessionDetailCacheTtlMs > 0) {
+      try {
+        await this.cache.set(cacheKey, result, this.sessionDetailCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed: ${String(err)}`)
+      }
+    }
+
+    return result
   }
 
   async updateSession(
@@ -601,10 +888,7 @@ export class ChatService {
     await this.ensureOrganization(orgId)
 
     const existing = await this.prisma.chatSession.findFirst({
-      where: {
-        id: sessionId,
-        organizationId: orgId,
-      },
+      where: { id: sessionId, organizationId: orgId },
       select: { id: true },
     })
 
@@ -620,9 +904,7 @@ export class ChatService {
         ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
         ...(dto.isPinned !== undefined ? { isPinned: dto.isPinned } : {}),
       },
-      include: {
-        _count: { select: { messages: true } },
-      },
+      include: { _count: { select: { messages: true } } },
     })
 
     await this.audit.record({
@@ -631,11 +913,13 @@ export class ChatService {
       action: 'chat.session.update',
       entity: 'chat_session',
       entityId: updated.id,
-      metadata: {
-        title: updated.title,
-        isPinned: updated.isPinned,
-      },
+      metadata: { title: updated.title, isPinned: updated.isPinned },
     })
+
+    await Promise.all([
+      this.bumpSessionListVersion(orgId),
+      this.invalidateSessionDetail(orgId, sessionId),
+    ])
 
     return this.toSessionSummary(updated)
   }
@@ -648,10 +932,7 @@ export class ChatService {
     await this.ensureOrganization(orgId)
 
     const existing = await this.prisma.chatSession.findFirst({
-      where: {
-        id: sessionId,
-        organizationId: orgId,
-      },
+      where: { id: sessionId, organizationId: orgId },
       select: { id: true },
     })
 
@@ -661,9 +942,7 @@ export class ChatService {
       )
     }
 
-    await this.prisma.chatSession.delete({
-      where: { id: existing.id },
-    })
+    await this.prisma.chatSession.delete({ where: { id: existing.id } })
 
     await this.audit.record({
       organizationId: orgId,
@@ -672,11 +951,16 @@ export class ChatService {
       entity: 'chat_session',
       entityId: existing.id,
     })
+
+    await Promise.all([
+      this.bumpSessionListVersion(orgId),
+      this.invalidateSessionDetail(orgId, sessionId),
+    ])
   }
 
-  /* ---------------------------------------------------------------------- */
-  /* Multi-tenant Ask & Persistent History                                  */
-  /* ---------------------------------------------------------------------- */
+  /* ------------------------------------------------------------------------ */
+  /* Ask (cache-aware)                                                        */
+  /* ------------------------------------------------------------------------ */
 
   async ask(
     orgId: string,
@@ -687,15 +971,14 @@ export class ChatService {
 
     const shouldPersist = dto.persist !== false
     let activeSessionId: string | null = null
-    let effectiveHistory: Array<{ role: 'user' | 'assistant'; content: string }> =
-      dto.history ?? []
+    let effectiveHistory: Array<{
+      role: 'user' | 'assistant'
+      content: string
+    }> = dto.history ?? []
 
     if (dto.sessionId?.trim()) {
       const existingSession = await this.prisma.chatSession.findFirst({
-        where: {
-          id: dto.sessionId.trim(),
-          organizationId: orgId,
-        },
+        where: { id: dto.sessionId.trim(), organizationId: orgId },
         include: {
           messages: {
             where: { organizationId: orgId },
@@ -719,44 +1002,25 @@ export class ChatService {
             (m: ChatMessage) => m.role === 'USER' || m.role === 'ASSISTANT',
           )
           .map((m: ChatMessage) => ({
-            role: m.role === 'USER' ? 'user' : 'assistant',
+            role: m.role === 'USER' ? ('user' as const) : ('assistant' as const),
             content: m.content,
           }))
       }
     }
 
-    const whereClause: {
-      organizationId: string
-      semanticModelId?: string
-      status?: string
-      id?: { in: string[] }
-    } = {
-      organizationId: orgId,
-    }
+    const isNewSession = shouldPersist && !activeSessionId
 
-    if (dto.semanticModelId?.trim()) {
-      whereClause.semanticModelId = dto.semanticModelId.trim()
-    }
+    // Cached context queries (biggest win: skips 2 DB queries per ask)
+    const [allDocs, glossaryTerms] = await Promise.all([
+      this.getCachedTmdlDocs(orgId, dto.semanticModelId, dto.status),
+      this.getCachedGlossary(orgId),
+    ])
 
-    if (dto.status && dto.status !== 'all') {
-      whereClause.status = dto.status
-    }
-
+    let docs = allDocs
     if (Array.isArray(dto.documentIds) && dto.documentIds.length > 0) {
-      whereClause.id = { in: dto.documentIds }
+      const idSet = new Set(dto.documentIds)
+      docs = allDocs.filter((d) => idSet.has(d.id))
     }
-
-    const [docs, glossaryTerms]: [TmdlDocument[], GlossaryTerm[]] =
-      await Promise.all([
-        this.prisma.tmdlDocument.findMany({
-          where: whereClause,
-          orderBy: { updatedAt: 'desc' },
-        }),
-        this.prisma.glossaryTerm.findMany({
-          where: { organizationId: orgId },
-          orderBy: { term: 'asc' },
-        }),
-      ])
 
     const maxDocs = dto.maxContextDocs ?? 8
     const ranked: RankedTmdlDoc[] = docs
@@ -929,6 +1193,19 @@ export class ChatService {
           created.messages.find(
             (m: { id: string; role: string }) => m.role === 'ASSISTANT',
           )?.id ?? null
+      }
+    }
+
+    // Cache invalidation after persist.
+    // - New session  -> bump list version so the new session shows up.
+    // - Existing     -> invalidate that session's detail (new messages appended).
+    //                   Do NOT bump list version: user is chatting, list can be
+    //                   stale up to TTL; bumping would kill hit rate for active orgs.
+    if (shouldPersist) {
+      if (isNewSession) {
+        await this.bumpSessionListVersion(orgId)
+      } else if (activeSessionId) {
+        await this.invalidateSessionDetail(orgId, activeSessionId)
       }
     }
 
