@@ -281,6 +281,7 @@ export class LayoutQueryFilterDto {
   pageName?: string;
 
   @IsOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(0)
   minVisuals?: number;
