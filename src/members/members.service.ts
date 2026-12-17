@@ -2,11 +2,17 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
+import type { Cache } from 'cache-manager'
 import { randomBytes, scryptSync } from 'node:crypto'
 import { AuditService } from '../audit/audit.service'
+import type { Prisma } from '../generated/prisma/client'
 import { Role } from '../generated/prisma/enums'
 import { PrismaService } from '../prisma/prisma.service'
 import {
@@ -14,21 +20,79 @@ import {
   UpdateMemberRoleDto,
 } from './dto/members.dto'
 
+type MemberListRow = Prisma.MembershipGetPayload<{
+  include: {
+    user: {
+      select: {
+        id: true
+        email: true
+        name: true
+        createdAt: true
+      }
+    }
+  }
+}>
+
 @Injectable()
 export class MembersService {
+  private readonly logger = new Logger(MembersService.name)
+  private readonly listCacheTtlMs: number
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-  ) {}
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: MEMBERS_LIST_CACHE_TTL_MS (default 300000 = 5 min). 0 disables caching.
+    this.listCacheTtlMs = this.resolveListCacheTtl()
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveListCacheTtl(): number {
+    const raw = this.config.get<string>('MEMBERS_LIST_CACHE_TTL_MS')
+    if (!raw) return 5 * 60 * 1000
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000
+    return parsed
+  }
+
+  private listCacheKey(orgId: string): string {
+    return `members:list:${orgId}`
+  }
+
+  private async invalidateListCache(orgId: string): Promise<void> {
+    const key = this.listCacheKey(orgId)
+    try {
+      await this.cache.del(key)
+      this.logger.debug(`Invalidated cache ${key}`)
+    } catch (err) {
+      this.logger.warn(`Cache invalidation failed for ${key}: ${String(err)}`)
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Unchanged helpers                                                      */
+  /* ---------------------------------------------------------------------- */
 
   private hashTemporaryPassword(): string {
     const salt = randomBytes(16).toString('hex')
-    const derived = scryptSync(randomBytes(24).toString('hex'), salt, 64).toString(
-      'hex',
-    )
+    const derived = scryptSync(
+      randomBytes(24).toString('hex'),
+      salt,
+      64,
+    ).toString('hex')
     return `${salt}:${derived}`
   }
 
+  /**
+   * Guard read used by write paths (`updateRole`, `remove`). Intentionally
+   * NOT cached — must see the fresh DB state to prevent races against the
+   * last-owner check and to avoid acting on stale membership data.
+   */
   private async getMembershipInOrg(orgId: string, membershipId: string) {
     const membership = await this.prisma.membership.findFirst({
       where: {
@@ -53,6 +117,11 @@ export class MembersService {
     return membership
   }
 
+  /**
+   * Safety check ensuring the org always has at least one OWNER. Must read
+   * fresh DB state — a cached count could allow a demotion/removal to leave
+   * the org with zero owners if another owner was just removed.
+   */
   private async ensureNotLastOwner(
     orgId: string,
     targetMembershipId: string,
@@ -90,8 +159,28 @@ export class MembersService {
     }
   }
 
-  async list(orgId: string) {
-    return this.prisma.membership.findMany({
+  /* ---------------------------------------------------------------------- */
+  /* Read path (cache-aware)                                                */
+  /* ---------------------------------------------------------------------- */
+
+  async list(orgId: string): Promise<MemberListRow[]> {
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId)
+      try {
+        const cached = await this.cache.get<MemberListRow[]>(key)
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (${cached.length} member${cached.length === 1 ? '' : 's'})`,
+          )
+          return cached
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`)
+      }
+      this.logger.debug(`Cache MISS ${key} — loading from database`)
+    }
+
+    const items = await this.prisma.membership.findMany({
       where: { organizationId: orgId },
       include: {
         user: {
@@ -105,7 +194,22 @@ export class MembersService {
       },
       orderBy: [{ role: 'asc' }, { createdAt: 'asc' }],
     })
+
+    if (this.listCacheTtlMs > 0) {
+      const key = this.listCacheKey(orgId)
+      try {
+        await this.cache.set(key, items, this.listCacheTtlMs)
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`)
+      }
+    }
+
+    return items
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Write paths (invalidate list cache after DB commit)                    */
+  /* ---------------------------------------------------------------------- */
 
   async add(orgId: string, actorId: string, dto: AddOrganizationMemberDto) {
     const normalizedEmail = dto.email.trim().toLowerCase()
@@ -160,6 +264,8 @@ export class MembersService {
       },
     })
 
+    await this.invalidateListCache(orgId)
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -205,6 +311,8 @@ export class MembersService {
       },
     })
 
+    await this.invalidateListCache(orgId)
+
     await this.audit.record({
       organizationId: orgId,
       actorId,
@@ -235,6 +343,8 @@ export class MembersService {
     await this.prisma.membership.delete({
       where: { id: membership.id },
     })
+
+    await this.invalidateListCache(orgId)
 
     await this.audit.record({
       organizationId: orgId,
