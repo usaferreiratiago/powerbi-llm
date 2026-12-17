@@ -22,15 +22,7 @@ export class OrganizationsController {
     return this.orgs.get(orgId);
   }
 
-  @Get(':orgId/members') @UseGuards(OrgAccessGuard)
-  members(@Param('orgId') orgId: string) {
-    return this.orgs.members(orgId);
-  }
 
-  @Post(':orgId/members') @UseGuards(OrgAccessGuard) @Roles(Role.ADMIN)
-  addMember(@Param('orgId') orgId: string, @CurrentUser() u: AuthUser, @Body() dto: AddMemberDto) {
-    return this.orgs.addMember(orgId, u.sub, dto);
-  }
 }
 /*
  * 20 9 1 7 15 8 5 14 18 9 17 21 5 18 9 2 5 9
