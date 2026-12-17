@@ -1,4 +1,4 @@
-# AI Governance Platform — API
+# Ledger
 
 Multi-tenant NestJS back-end for LLM-ready semantic governance (measures, glossary,
 approval workflow, audit trail). Neon Postgres + Prisma.
