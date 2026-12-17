@@ -2,11 +2,15 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
 import { JwtService } from '@nestjs/jwt';
 import {
   createCipheriv,
@@ -16,6 +20,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+import type { OktaIntegrationConfig } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { UpsertOktaConfigDto } from './dto/okta.dto';
 
@@ -72,13 +77,120 @@ interface OktaUserInfoResponse {
   preferred_username?: string;
 }
 
+/**
+ * Wraps the raw OktaIntegrationConfig row so a single stable cache entry per
+ * org can distinguish "cache miss" (undefined from cache.get) from "we
+ * checked and DB has no row" (cached record === null).
+ */
+type CachedConfigRow = {
+  record: OktaIntegrationConfig | null;
+};
+
 @Injectable()
 export class OktaService {
+  private readonly logger = new Logger(OktaService.name);
+  private readonly configCacheTtlMs: number;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly jwt: JwtService,
-  ) {}
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: OKTA_CONFIG_CACHE_TTL_MS (default 300000 = 5 min). 0 disables.
+    this.configCacheTtlMs = this.resolveConfigCacheTtl();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Cache helpers                                                            */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveConfigCacheTtl(): number {
+    const raw = this.config.get<string>('OKTA_CONFIG_CACHE_TTL_MS');
+    if (!raw) return 5 * 60 * 1000;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000;
+    return parsed;
+  }
+
+  private configCacheKey(orgId: string): string {
+    return `okta:config:${orgId}`;
+  }
+
+  /**
+   * Cache-aside read of the raw OktaIntegrationConfig row for an org.
+   * Returns `null` when no row exists (cached as `{ record: null }` to
+   * distinguish from a cache miss). Falls back to DB on cache failure —
+   * OAuth flows must not break because the cache is down.
+   */
+  private async getCachedConfigRow(
+    orgId: string,
+  ): Promise<OktaIntegrationConfig | null> {
+    const key = this.configCacheKey(orgId);
+
+    if (this.configCacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<CachedConfigRow>(key);
+        if (cached) {
+          this.logger.debug(
+            `Cache HIT ${key} (record=${cached.record ? 'present' : 'none'})`,
+          );
+          return cached.record;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${key}: ${String(err)}`);
+      }
+
+      this.logger.debug(`Cache MISS ${key} — loading from database`);
+    }
+
+    const record = await this.prisma.oktaIntegrationConfig.findUnique({
+      where: { organizationId: orgId },
+    });
+
+    if (this.configCacheTtlMs > 0) {
+      try {
+        await this.cache.set<CachedConfigRow>(
+          key,
+          { record },
+          this.configCacheTtlMs,
+        );
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${key}: ${String(err)}`);
+      }
+    }
+
+    return record;
+  }
+
+  /**
+   * Seeds the cache directly with a known value (used after upsert so the
+   * immediately-following getOrganizationConfig() call in the same method
+   * doesn't round-trip to the DB again).
+   */
+  private async setCachedConfigRow(
+    orgId: string,
+    record: OktaIntegrationConfig | null,
+  ): Promise<void> {
+    if (this.configCacheTtlMs === 0) return;
+    const key = this.configCacheKey(orgId);
+    try {
+      await this.cache.set<CachedConfigRow>(
+        key,
+        { record },
+        this.configCacheTtlMs,
+      );
+      this.logger.debug(
+        `Seeded cache ${key} (record=${record ? 'present' : 'none'})`,
+      );
+    } catch (err) {
+      this.logger.warn(`Cache seed failed for ${key}: ${String(err)}`);
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Scope and secret helpers (unchanged)                                     */
+  /* ------------------------------------------------------------------------ */
 
   private parseScopes(raw?: string | null): string[] {
     const parsed = (
@@ -154,6 +266,10 @@ export class OktaService {
     return `••••${trimmed.slice(-4)}`;
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Guards (unchanged — must stay direct)                                    */
+  /* ------------------------------------------------------------------------ */
+
   private async ensureOrganizationExists(organizationId: string): Promise<void> {
     const org = await this.prisma.organization.findUnique({
       where: { id: organizationId },
@@ -188,12 +304,14 @@ export class OktaService {
     }
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Config CRUD (cache-aware)                                                */
+  /* ------------------------------------------------------------------------ */
+
   async getOrganizationConfig(organizationId: string, actorUserId?: string) {
     await this.assertOrgAdminOrOwner(organizationId, actorUserId);
 
-    const dbConfig = await this.prisma.oktaIntegrationConfig.findUnique({
-      where: { organizationId },
-    });
+    const dbConfig = await this.getCachedConfigRow(organizationId);
 
     const envIssuer =
       this.config.get<string>('OKTA_ISSUER')?.trim().replace(/\/+$/, '') ||
@@ -232,9 +350,7 @@ export class OktaService {
   ) {
     await this.assertOrgAdminOrOwner(organizationId, actorUserId);
 
-    const existing = await this.prisma.oktaIntegrationConfig.findUnique({
-      where: { organizationId },
-    });
+    const existing = await this.getCachedConfigRow(organizationId);
 
     const normalizedIssuer =
       dto.issuer !== undefined
@@ -267,7 +383,7 @@ export class OktaService {
       }
     }
 
-    await this.prisma.oktaIntegrationConfig.upsert({
+    const saved = await this.prisma.oktaIntegrationConfig.upsert({
       where: { organizationId },
       create: {
         organizationId,
@@ -290,22 +406,27 @@ export class OktaService {
       },
     });
 
+    // Seed the cache directly with the saved row so the getOrganizationConfig
+    // call below HITs the cache instead of round-tripping to the DB again.
+    await this.setCachedConfigRow(organizationId, saved);
+
     return this.getOrganizationConfig(organizationId, actorUserId);
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* Tenant config resolution (cache-aware — hot path)                        */
+  /* ------------------------------------------------------------------------ */
 
   async resolveTenantConfig(
     organizationId?: string,
     issuerOverride?: string,
   ): Promise<ResolvedOktaTenantConfig> {
-    let dbConfig: Awaited<
-      ReturnType<typeof this.prisma.oktaIntegrationConfig.findUnique>
-    > = null;
+    let dbConfig: OktaIntegrationConfig | null = null;
 
     if (organizationId) {
+      // Guard: keep direct so a deleted org is respected even with cache.
       await this.ensureOrganizationExists(organizationId);
-      dbConfig = await this.prisma.oktaIntegrationConfig.findUnique({
-        where: { organizationId },
-      });
+      dbConfig = await this.getCachedConfigRow(organizationId);
 
       if (dbConfig && !dbConfig.isActive) {
         throw new BadRequestException(
@@ -374,6 +495,10 @@ export class OktaService {
       isActive: dbConfig?.isActive ?? true,
     };
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* ID token / state helpers (unchanged)                                     */
+  /* ------------------------------------------------------------------------ */
 
   private decodeJwtPayload(jwtToken: string): OktaIdTokenClaims {
     const parts = jwtToken.split('.');
@@ -560,6 +685,10 @@ export class OktaService {
     }
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Auth-critical DB operations (unchanged — always direct)                  */
+  /* ------------------------------------------------------------------------ */
+
   private async loginWithOkta(input: {
     organizationId: string | null;
     issuer: string;
@@ -700,6 +829,10 @@ export class OktaService {
       message: 'Okta account successfully linked.',
     };
   }
+
+  /* ------------------------------------------------------------------------ */
+  /* State signing / verification (unchanged — pure crypto)                   */
+  /* ------------------------------------------------------------------------ */
 
   private signState(payload: OktaOAuthState): string {
     const secret = this.getStateSecret();
