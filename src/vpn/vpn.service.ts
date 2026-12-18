@@ -1,19 +1,23 @@
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Cache } from 'cache-manager';
 import {
   createCipheriv,
   createDecipheriv,
   createHash,
   randomBytes,
 } from 'node:crypto';
-import { isIP } from 'node:net';
 import * as net from 'node:net';
+import { isIP } from 'node:net';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   TestVpnConnectionDto,
@@ -62,12 +66,94 @@ export interface VpnConfigView {
   updatedAt: Date | null;
 }
 
+const DEFAULT_VPN_CONFIG_TTL_MS = 60_000;
+const DEFAULT_VPN_MEMBERSHIP_TTL_MS = 30_000;
+const DEFAULT_VPN_TOKEN_TTL_MS = 30_000;
+
 @Injectable()
 export class VpnService {
+  private readonly logger = new Logger(VpnService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {}
+
+  private parseTtlMs(raw: unknown, fallback: number): number {
+    const value = Number(raw);
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  }
+
+  private getConfigCacheTtlMs(): number {
+    return this.parseTtlMs(
+      this.config.get('VPN_CACHE_TTL_MS') ?? this.config.get('CACHE_TTL_MS'),
+      DEFAULT_VPN_CONFIG_TTL_MS,
+    );
+  }
+
+  private getMembershipCacheTtlMs(): number {
+    return this.parseTtlMs(
+      this.config.get('VPN_MEMBERSHIP_CACHE_TTL_MS'),
+      DEFAULT_VPN_MEMBERSHIP_TTL_MS,
+    );
+  }
+
+  private getApiTokenCacheTtlMs(): number {
+    return this.parseTtlMs(
+      this.config.get('VPN_TOKEN_CACHE_TTL_MS'),
+      DEFAULT_VPN_TOKEN_TTL_MS,
+    );
+  }
+
+  private configCacheKey(organizationId: string): string {
+    return `vpn:config:${organizationId}`;
+  }
+
+  private membershipCacheKey(organizationId: string, userId: string): string {
+    return `vpn:membership:${organizationId}:${userId}`;
+  }
+
+  private apiTokenCacheKey(organizationId: string): string {
+    return `vpn:api-token:${organizationId}`;
+  }
+
+  private async cacheGet<T>(key: string): Promise<T | undefined> {
+    try {
+      const value = await this.cacheManager.get<T>(key);
+      return value === null ? undefined : value;
+    } catch (error) {
+      this.logger.warn(`Cache read failed for key "${key}": ${String(error)}`);
+      return undefined;
+    }
+  }
+
+  private async cacheSet<T>(
+    key: string,
+    value: T,
+    ttlMs: number,
+  ): Promise<void> {
+    try {
+      await this.cacheManager.set(key, value, ttlMs);
+    } catch (error) {
+      this.logger.warn(`Cache write failed for key "${key}": ${String(error)}`);
+    }
+  }
+
+  private async cacheDel(key: string): Promise<void> {
+    try {
+      await this.cacheManager.del(key);
+    } catch (error) {
+      this.logger.warn(`Cache delete failed for key "${key}": ${String(error)}`);
+    }
+  }
+
+  private async invalidateOrgCaches(organizationId: string): Promise<void> {
+    await Promise.all([
+      this.cacheDel(this.configCacheKey(organizationId)),
+      this.cacheDel(this.apiTokenCacheKey(organizationId)),
+    ]);
+  }
 
   private getEncryptionKey(): Buffer {
     const rawKey =
@@ -196,10 +282,17 @@ export class VpnService {
     organizationId: string,
     userId?: string,
   ): Promise<string> {
-    await this.ensureOrganizationExists(organizationId);
     if (!userId) {
       throw new UnauthorizedException('Authentication is required.');
     }
+
+    const cacheKey = this.membershipCacheKey(organizationId, userId);
+    const cachedRole = await this.cacheGet<string>(cacheKey);
+    if (cachedRole) {
+      return cachedRole;
+    }
+
+    await this.ensureOrganizationExists(organizationId);
     const membership = await this.prisma.membership.findUnique({
       where: {
         userId_organizationId: {
@@ -214,6 +307,12 @@ export class VpnService {
         'You are not a member of this organization.',
       );
     }
+
+    await this.cacheSet(
+      cacheKey,
+      membership.role,
+      this.getMembershipCacheTtlMs(),
+    );
     return membership.role;
   }
 
@@ -235,6 +334,12 @@ export class VpnService {
   ): Promise<VpnConfigView> {
     await this.assertOrgMember(organizationId, actorUserId);
 
+    const cacheKey = this.configCacheKey(organizationId);
+    const cached = await this.cacheGet<VpnConfigView>(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
     const dbConfig = await this.prisma.vpnIntegrationConfig.findUnique({
       where: { organizationId },
     });
@@ -243,15 +348,20 @@ export class VpnService {
       this.config.get<string>('VPN_PROVIDER'),
     );
     const envHost = this.config.get<string>('VPN_GATEWAY_HOST')?.trim() || null;
-    const envPortRaw = Number(this.config.get<string>('VPN_GATEWAY_PORT') ?? 443);
-    const envPort = Number.isFinite(envPortRaw) && envPortRaw > 0 ? envPortRaw : 443;
+    const envPortRaw = Number(
+      this.config.get<string>('VPN_GATEWAY_PORT') ?? 443,
+    );
+    const envPort =
+      Number.isFinite(envPortRaw) && envPortRaw > 0 ? envPortRaw : 443;
     const envZtnaUrl =
       this.config.get<string>('VPN_ZTNA_TELEMETRY_URL')?.trim() || null;
-    const envProfile = this.config.get<string>('VPN_PROFILE_NAME')?.trim() || null;
+    const envProfile =
+      this.config.get<string>('VPN_PROFILE_NAME')?.trim() || null;
     const envRealm = this.config.get<string>('VPN_REALM')?.trim() || null;
     const envAuthMethod =
       this.config.get<string>('VPN_AUTH_METHOD')?.trim() || 'SAML_SSO';
-    const envClientId = this.config.get<string>('VPN_CLIENT_ID')?.trim() || null;
+    const envClientId =
+      this.config.get<string>('VPN_CLIENT_ID')?.trim() || null;
     const envCidrs = this.parseCidrs(
       (this.config.get<string>('VPN_ALLOWED_CIDRS') ?? '')
         .split(',')
@@ -270,9 +380,11 @@ export class VpnService {
     const gatewayHost = dbConfig?.gatewayHost ?? envHost;
     const clientId = dbConfig?.clientId ?? envClientId;
 
-    return {
+    const view: VpnConfigView = {
       organizationId,
-      configured: Boolean(gatewayHost || clientId || dbConfig?.ztnaTelemetryUrl),
+      configured: Boolean(
+        gatewayHost || clientId || dbConfig?.ztnaTelemetryUrl,
+      ),
       source: dbConfig ? 'database' : 'environment',
       provider: dbConfig?.provider ?? envProvider,
       displayName: dbConfig?.displayName ?? null,
@@ -300,6 +412,9 @@ export class VpnService {
       lastTestLatencyMs: dbConfig?.lastTestLatencyMs ?? null,
       updatedAt: dbConfig?.updatedAt ?? null,
     };
+
+    await this.cacheSet(cacheKey, view, this.getConfigCacheTtlMs());
+    return view;
   }
 
   async upsertConfig(
@@ -439,6 +554,7 @@ export class VpnService {
       },
     });
 
+    await this.invalidateOrgCaches(organizationId);
     return this.getConfig(organizationId, actorUserId);
   }
 
@@ -472,14 +588,23 @@ export class VpnService {
   }
 
   async getDecryptedApiToken(organizationId: string): Promise<string | null> {
+    const cacheKey = this.apiTokenCacheKey(organizationId);
+    const cached = await this.cacheGet<string | null>(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
     const dbConfig = await this.prisma.vpnIntegrationConfig.findUnique({
       where: { organizationId },
       select: { apiToken: true },
     });
-    if (dbConfig?.apiToken) {
-      return this.decryptSecret(dbConfig.apiToken);
-    }
-    return this.config.get<string>('VPN_API_TOKEN')?.trim() || null;
+
+    const token = dbConfig?.apiToken
+      ? this.decryptSecret(dbConfig.apiToken)
+      : this.config.get<string>('VPN_API_TOKEN')?.trim() || null;
+
+    await this.cacheSet(cacheKey, token, this.getApiTokenCacheTtlMs());
+    return token;
   }
 
   async testConnection(
@@ -543,6 +668,8 @@ export class VpnService {
       },
     });
 
+    await this.cacheDel(this.configCacheKey(organizationId));
+
     return {
       organizationId,
       provider: cfg.provider,
@@ -574,7 +701,8 @@ export class VpnService {
         ? true
         : cfg.allowedCidrs.some((cidr) => this.isIpInCidr(ip, cidr));
 
-    const ztnaCompliant = !cfg.requireZtnaPosture || Boolean(dto.ztnaTag?.trim());
+    const ztnaCompliant =
+      !cfg.requireZtnaPosture || Boolean(dto.ztnaTag?.trim());
     const allowed = cfg.isActive && inAllowedCidr && ztnaCompliant;
 
     return {

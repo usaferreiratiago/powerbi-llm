@@ -128,7 +128,8 @@ export class UpsertVpnConfigDto {
   requireZtnaPosture?: boolean;
 
   @ApiPropertyOptional({
-    description: 'Optional health check path appended to the gateway/telemetry URL.',
+    description:
+      'Optional health check path appended to the gateway/telemetry URL.',
   })
   @IsOptional()
   @IsString()

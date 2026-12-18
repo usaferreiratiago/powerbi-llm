@@ -1,11 +1,31 @@
+import { CacheModule } from '@nestjs/cache-manager';
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PrismaModule } from '../prisma/prisma.module';
 import { VpnController } from './vpn.controller';
 import { VpnService } from './vpn.service';
 
+function parsePositiveInt(raw: unknown, fallback: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
 @Module({
-  imports: [ConfigModule, PrismaModule],
+  imports: [
+    ConfigModule,
+    PrismaModule,
+    CacheModule.registerAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        ttl: parsePositiveInt(
+          config.get('VPN_CACHE_TTL_MS') ?? config.get('CACHE_TTL_MS'),
+          60_000,
+        ),
+        max: parsePositiveInt(config.get('VPN_CACHE_MAX_ITEMS'), 500),
+      }),
+    }),
+  ],
   controllers: [VpnController],
   providers: [VpnService],
   exports: [VpnService],

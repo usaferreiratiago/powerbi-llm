@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   Put,
   UseGuards,
@@ -39,16 +40,20 @@ export class VpnController {
   @ApiOperation({
     summary: 'Get multi-tenant VPN configuration for an organization.',
   })
-  getConfig(@Param('orgId') orgId: string, @CurrentUser() user: AuthUser) {
+  getConfig(
+    @Param('orgId', ParseUUIDPipe) orgId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.vpnService.getConfig(orgId, user.sub);
   }
 
   @Put('config')
   @ApiOperation({
-    summary: 'Create or update multi-tenant VPN configuration for an organization.',
+    summary:
+      'Create or update multi-tenant VPN configuration for an organization.',
   })
   upsertConfig(
-    @Param('orgId') orgId: string,
+    @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() dto: UpsertVpnConfigDto,
     @CurrentUser() user: AuthUser,
   ) {
@@ -61,7 +66,7 @@ export class VpnController {
       'Test VPN gateway reachability, CIDR rules, and Zero Trust posture for an organization.',
   })
   testConnection(
-    @Param('orgId') orgId: string,
+    @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() dto: TestVpnConnectionDto,
     @CurrentUser() user: AuthUser,
   ) {
@@ -74,7 +79,7 @@ export class VpnController {
       'Evaluate whether a client IP and Zero Trust posture satisfy the organization VPN policy.',
   })
   sessionCheck(
-    @Param('orgId') orgId: string,
+    @Param('orgId', ParseUUIDPipe) orgId: string,
     @Body() dto: VpnSessionCheckDto,
     @CurrentUser() user: AuthUser,
   ) {
