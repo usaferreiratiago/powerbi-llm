@@ -1,4 +1,13 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import { createHash } from 'node:crypto';
 import {
   CompareTmdlDto,
   GlossaryAlignmentItem,
@@ -10,6 +19,13 @@ import {
   TmdlObjectKind,
 } from './dto/tmdlcompare.dto';
 
+/**
+ * Bump this version when the shape of `TmdlCompareResponse` changes (e.g., a
+ * new field is added). The version is embedded in the cache key — bumping it
+ * immediately invalidates every cached response instead of waiting for TTL.
+ */
+const COMPARE_CACHE_VERSION = 'v1';
+
 type LineDiffOp =
   | { type: 'context'; line: string }
   | { type: 'add'; line: string }
@@ -17,13 +33,139 @@ type LineDiffOp =
 
 @Injectable()
 export class TmdlCompareService {
-  compare(dto: CompareTmdlDto): TmdlCompareResponse {
+  private readonly logger = new Logger(TmdlCompareService.name);
+  private readonly cacheTtlMs: number;
+
+  constructor(
+    private readonly config: ConfigService,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {
+    // Env: TMDLCOMPARE_CACHE_TTL_MS (default 300000 = 5 min). 0 disables.
+    this.cacheTtlMs = this.resolveCacheTtl();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cache helpers                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  private resolveCacheTtl(): number {
+    const raw = this.config.get<string>('TMDLCOMPARE_CACHE_TTL_MS');
+    if (!raw) return 5 * 60 * 1000;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000;
+    return parsed;
+  }
+
+  /**
+   * Deterministic cache key from the full comparison input.
+   *
+   * The `organizationId` and `semanticModelId` are included because they
+   * appear verbatim in the response — if we excluded them, a comparison
+   * computed for org A could be served to org B with the wrong orgId
+   * echoed back.
+   *
+   * `JSON.stringify` on the full DTO is simple and correct for typical
+   * payloads (1–5 MB). For very large inputs (hundreds of MB), consider
+   * switching to a streaming hash — see the docblock above the service
+   * class for the trade-off.
+   */
+  private computeCacheKey(dto: CompareTmdlDto): string {
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          organizationId: dto.organizationId ?? null,
+          semanticModelId: dto.semanticModelId ?? null,
+          originalFiles: dto.originalFiles,
+          enrichedFiles: dto.enrichedFiles,
+          glossaryTerms: dto.glossaryTerms ?? [],
+          includeUnchanged: dto.includeUnchanged ?? false,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 32);
+    return `tmdlcompare:compare:${COMPARE_CACHE_VERSION}:${hash}`;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Public entry point                                                     */
+  /* ---------------------------------------------------------------------- */
+
+  async compare(dto: CompareTmdlDto): Promise<TmdlCompareResponse> {
+    // Validate input BEFORE the cache lookup — invalid requests must not
+    // be cached (otherwise a rejected input could be served as a "successful"
+    // cached response on retry).
     if (!dto.originalFiles?.length && !dto.enrichedFiles?.length) {
       throw new BadRequestException(
         'At least one original or enriched TMDL file must be provided.',
       );
     }
 
+    const cacheKey = this.computeCacheKey(dto);
+
+    // ---- Cache-aside read ----
+    if (this.cacheTtlMs > 0) {
+      try {
+        const cached = await this.cache.get<TmdlCompareResponse>(cacheKey);
+        if (cached) {
+          this.logger.debug(`Cache HIT ${cacheKey}`);
+          // Deep-clone so callers can never mutate the cached value.
+          // structuredClone is faster than JSON roundtrip for large responses
+          // and TmdlCompareResponse is a plain JSON-compatible object.
+          const cloned = structuredClone(cached);
+          // Override comparedAt with a fresh timestamp — the response should
+          // reflect when the user performed this comparison, not when the
+          // cache was populated.
+          cloned.comparedAt = new Date().toISOString();
+          return cloned;
+        }
+      } catch (err) {
+        this.logger.warn(`Cache read failed for ${cacheKey}: ${String(err)}`);
+      }
+      this.logger.debug(`Cache MISS ${cacheKey} — computing comparison`);
+    }
+
+    // ---- Compute from input ----
+    const response = this.computeCompareResponse(dto);
+
+    // ---- Cache write ----
+    if (this.cacheTtlMs > 0) {
+      try {
+        await this.cache.set(cacheKey, response, this.cacheTtlMs);
+      } catch (err) {
+        this.logger.warn(`Cache write failed for ${cacheKey}: ${String(err)}`);
+      }
+    }
+
+    return response;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Public invalidation hook (optional)                                    */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Invalidates a cached comparison for a specific input. Useful for targeted
+   * invalidation — e.g., if a downstream processor changes the compare
+   * algorithm in a backward-compatible way and you want fresh results without
+   * bumping `COMPARE_CACHE_VERSION` (which would invalidate everything).
+   */
+  async invalidateCompareCache(dto: CompareTmdlDto): Promise<void> {
+    const cacheKey = this.computeCacheKey(dto);
+    try {
+      await this.cache.del(cacheKey);
+      this.logger.debug(`Invalidated cache ${cacheKey}`);
+    } catch (err) {
+      this.logger.warn(
+        `Cache invalidation failed for ${cacheKey}: ${String(err)}`,
+      );
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Computation (unchanged from original)                                  */
+  /* ---------------------------------------------------------------------- */
+
+  private computeCompareResponse(dto: CompareTmdlDto): TmdlCompareResponse {
     const glossary = dto.glossaryTerms ?? [];
     const includeUnchanged = dto.includeUnchanged ?? false;
 
@@ -84,7 +226,10 @@ export class TmdlCompareService {
       (g) => g.presentInEnriched || g.presentInOriginal,
     ).length;
 
-    const overallHighlights = this.buildOverallHighlights(totals, glossarySummary);
+    const overallHighlights = this.buildOverallHighlights(
+      totals,
+      glossarySummary,
+    );
 
     return {
       comparedAt: new Date().toISOString(),

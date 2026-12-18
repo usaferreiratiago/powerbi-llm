@@ -15,7 +15,7 @@ export class TmdlCompareController {
     summary:
       'Compare original TMDL files against AI-enriched TMDL files and glossary terms',
   })
-  compare(@Body() dto: CompareTmdlDto): TmdlCompareResponse {
+  async compare(@Body() dto: CompareTmdlDto): Promise<TmdlCompareResponse> {
     return this.tmdlCompareService.compare(dto);
   }
 }
