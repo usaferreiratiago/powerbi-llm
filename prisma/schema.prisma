@@ -253,6 +253,7 @@ model AiProviderConfig {
   organizationId String
   provider       AiProvider
   model          String
+  baseUrl        String?
   encryptedKey   String?
   keyHint        String?
   systemPrompt   String?
