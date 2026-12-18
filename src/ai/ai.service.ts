@@ -89,6 +89,10 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
 const DEFAULT_AI_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000
 const LOCAL_DEV_ENCRYPTION_SECRET = 'powerbi-llm-local-ai-key-secret'
 
+type AiProviderConfigRecord = AiProviderConfig & {
+  baseUrl?: string | null
+}
+
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name)
@@ -142,11 +146,11 @@ export class AiService {
 
   private async getCachedProviderConfigs(
     orgId: string,
-  ): Promise<AiProviderConfig[]> {
+  ): Promise<AiProviderConfigRecord[]> {
     const key = this.configCacheKey(orgId)
 
     try {
-      const cached = await this.cache.get<AiProviderConfig[]>(key)
+      const cached = await this.cache.get<AiProviderConfigRecord[]>(key)
       if (Array.isArray(cached)) {
         this.logger.debug(
           `Cache HIT ${key} (${cached.length} row${cached.length === 1 ? '' : 's'})`,
@@ -159,11 +163,10 @@ export class AiService {
 
     this.logger.debug(`Cache MISS ${key} — loading from database`)
 
-    const rows: AiProviderConfig[] =
-      await this.prisma.aiProviderConfig.findMany({
-        where: { organizationId: orgId },
-        orderBy: { updatedAt: 'desc' },
-      })
+    const rows = (await this.prisma.aiProviderConfig.findMany({
+      where: { organizationId: orgId },
+      orderBy: { updatedAt: 'desc' },
+    })) as AiProviderConfigRecord[]
 
     try {
       await this.cache.set(key, rows, this.configCacheTtlMs)
@@ -221,13 +224,15 @@ export class AiService {
     return this.config.get<string>(catalog.envKeyName)?.trim() || ''
   }
 
-  private normalizeBaseUrl(
+  private normalizePersistedBaseUrl(
     rawBaseUrl: string | null | undefined,
-    fallbackUrl: string,
-  ): string {
+  ): string | null {
+    if (rawBaseUrl === undefined) {
+      return null
+    }
     const candidate = rawBaseUrl?.trim()
     if (!candidate) {
-      return fallbackUrl
+      return null
     }
 
     let parsed: URL
@@ -244,6 +249,13 @@ export class AiService {
     }
 
     return parsed.toString().replace(/\/+$/, '')
+  }
+
+  private resolveEndpointUrl(
+    rawBaseUrl: string | null | undefined,
+    fallbackUrl: string,
+  ): string {
+    return this.normalizePersistedBaseUrl(rawBaseUrl) ?? fallbackUrl
   }
 
   /* ------------------------------------------------------------------------ */
@@ -310,7 +322,7 @@ export class AiService {
   /* Config serialization                                                     */
   /* ------------------------------------------------------------------------ */
 
-  private serializeConfig(record: AiProviderConfig) {
+  private serializeConfig(record: AiProviderConfigRecord) {
     const provider = this.toDtoProvider(record.provider)
     const catalog = this.getProviderCatalog(provider)
     const envFallbackAvailable = Boolean(this.getEnvApiKey(catalog))
@@ -326,7 +338,7 @@ export class AiService {
       hasSavedApiKey: Boolean(record.encryptedKey),
       maskedApiKey: record.keyHint,
       usingEnvFallback: !record.encryptedKey && envFallbackAvailable,
-      baseUrl: null,
+      baseUrl: record.baseUrl ?? null,
       systemPrompt: record.systemPrompt,
       temperature: record.temperature,
       maxTokens: record.maxTokens,
@@ -345,7 +357,7 @@ export class AiService {
 
     const savedRows = await this.getCachedProviderConfigs(orgId)
 
-    const savedByProvider = new Map<AiProvider, AiProviderConfig>(
+    const savedByProvider = new Map<AiProvider, AiProviderConfigRecord>(
       savedRows.map((row) => [this.toDtoProvider(row.provider), row]),
     )
 
@@ -389,18 +401,21 @@ export class AiService {
       throw new BadRequestException('Model name is required.')
     }
 
-    const baseUrl = this.normalizeBaseUrl(dto.baseUrl, catalog.defaultBaseUrl)
     const prismaProvider = this.toPrismaProvider(dto.provider)
 
-    const existing: AiProviderConfig | null =
-      await this.prisma.aiProviderConfig.findUnique({
-        where: {
-          organizationId_provider: {
-            organizationId: orgId,
-            provider: prismaProvider,
-          },
+    const existing = (await this.prisma.aiProviderConfig.findUnique({
+      where: {
+        organizationId_provider: {
+          organizationId: orgId,
+          provider: prismaProvider,
         },
-      })
+      },
+    })) as AiProviderConfigRecord | null
+
+    const baseUrl =
+      dto.baseUrl !== undefined
+        ? this.normalizePersistedBaseUrl(dto.baseUrl)
+        : (existing?.baseUrl ?? null)
 
     const trimmedKey = dto.apiKey?.trim()
     let encryptedKey = existing?.encryptedKey ?? null
@@ -449,24 +464,26 @@ export class AiService {
           organizationId: orgId,
           provider: prismaProvider,
           model,
+          baseUrl,
           encryptedKey,
           keyHint,
           systemPrompt,
           temperature,
           maxTokens,
           isActive,
-        },
+        } as never,
         update: {
           model,
+          baseUrl,
           encryptedKey,
           keyHint,
           systemPrompt,
           temperature,
           maxTokens,
           isActive,
-        },
+        } as never,
       })
-    })) as AiProviderConfig
+    })) as AiProviderConfigRecord
 
     await this.invalidateProviderConfigsCache(orgId)
 
@@ -480,16 +497,13 @@ export class AiService {
         provider: saved.provider,
         providerName: catalog.name,
         model: saved.model,
-        baseUrl,
+        baseUrl: saved.baseUrl ?? null,
         hasSavedApiKey: Boolean(saved.encryptedKey),
         isActive: saved.isActive,
       },
     })
 
-    return {
-      ...this.serializeConfig(saved),
-      baseUrl: dto.baseUrl?.trim() ? baseUrl : null,
-    }
+    return this.serializeConfig(saved)
   }
 
   async deleteConfig(orgId: string, actorId: string, provider: AiProvider) {
@@ -497,15 +511,14 @@ export class AiService {
     this.getProviderCatalog(provider)
     const prismaProvider = this.toPrismaProvider(provider)
 
-    const existing: AiProviderConfig | null =
-      await this.prisma.aiProviderConfig.findUnique({
-        where: {
-          organizationId_provider: {
-            organizationId: orgId,
-            provider: prismaProvider,
-          },
+    const existing = (await this.prisma.aiProviderConfig.findUnique({
+      where: {
+        organizationId_provider: {
+          organizationId: orgId,
+          provider: prismaProvider,
         },
-      })
+      },
+    })) as AiProviderConfigRecord | null
 
     if (!existing) {
       throw new NotFoundException(
@@ -571,8 +584,10 @@ export class AiService {
       )
     }
 
-    const endpoint = this.normalizeBaseUrl(
-      (dto as GenerateAiDto & { baseUrl?: string | null }).baseUrl,
+    const requestBaseUrl = (dto as GenerateAiDto & { baseUrl?: string | null })
+      .baseUrl
+    const endpoint = this.resolveEndpointUrl(
+      requestBaseUrl !== undefined ? requestBaseUrl : providerConfig?.baseUrl,
       catalog.defaultBaseUrl,
     )
 
