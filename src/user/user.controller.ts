@@ -46,6 +46,16 @@ export class UserController {
     return req.user?.id ?? req.user?.sub ?? req.user?.userId ?? 'system'
   }
 
+  private resolveCurrentUserId(req: RequestWithUser): string {
+    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
+    if (!currentUserId) {
+      throw new BadRequestException(
+        'Authenticated user ID is not present in request.',
+      )
+    }
+    return currentUserId
+  }
+
   @Get()
   async listUsers(
     @Query() query: UserQueryDto,
@@ -57,11 +67,7 @@ export class UserController {
   async getCurrentUser(
     @Req() req: RequestWithUser,
   ): Promise<SafeUserResponse> {
-    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
-    if (!currentUserId) {
-      throw new BadRequestException('Authenticated user ID is not present in request.')
-    }
-    return this.userService.getUserById(currentUserId)
+    return this.userService.getUserById(this.resolveCurrentUserId(req))
   }
 
   @Patch('me')
@@ -69,10 +75,7 @@ export class UserController {
     @Req() req: RequestWithUser,
     @Body() dto: UpdateUserDto,
   ): Promise<SafeUserResponse> {
-    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
-    if (!currentUserId) {
-      throw new BadRequestException('Authenticated user ID is not present in request.')
-    }
+    const currentUserId = this.resolveCurrentUserId(req)
     return this.userService.updateUser(currentUserId, dto, currentUserId)
   }
 
@@ -81,10 +84,7 @@ export class UserController {
     @Req() req: RequestWithUser,
     @Body() dto: UpdateUserAvatarDto,
   ): Promise<SafeUserResponse> {
-    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
-    if (!currentUserId) {
-      throw new BadRequestException('Authenticated user ID is not present in request.')
-    }
+    const currentUserId = this.resolveCurrentUserId(req)
     return this.userService.updateAvatarByUrl(currentUserId, dto, currentUserId)
   }
 
@@ -98,10 +98,7 @@ export class UserController {
     @Req() req: RequestWithUser,
     @UploadedFile() file: UploadedAvatarFile,
   ): Promise<SafeUserResponse> {
-    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
-    if (!currentUserId) {
-      throw new BadRequestException('Authenticated user ID is not present in request.')
-    }
+    const currentUserId = this.resolveCurrentUserId(req)
     return this.userService.uploadAvatarFile(currentUserId, file, currentUserId)
   }
 
@@ -109,10 +106,7 @@ export class UserController {
   async removeCurrentUserAvatar(
     @Req() req: RequestWithUser,
   ): Promise<SafeUserResponse> {
-    const currentUserId = req.user?.id ?? req.user?.sub ?? req.user?.userId
-    if (!currentUserId) {
-      throw new BadRequestException('Authenticated user ID is not present in request.')
-    }
+    const currentUserId = this.resolveCurrentUserId(req)
     return this.userService.removeAvatar(currentUserId, currentUserId)
   }
 

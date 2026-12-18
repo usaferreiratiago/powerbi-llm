@@ -1,11 +1,16 @@
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common'
 import * as argon2 from 'argon2'
+import type { Cache } from 'cache-manager'
+import { createHash } from 'crypto'
 import { AuditService } from '../audit/audit.service'
 import { Prisma, Role } from '../generated/prisma/client'
 import { PrismaService } from '../prisma/prisma.service'
@@ -30,6 +35,13 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
 ])
 
 const MAX_AVATAR_FILE_BYTES = 2 * 1024 * 1024 // 2 MB
+
+const CACHE_TTL_MS = {
+  userById: 60_000,
+  userByEmail: 60_000,
+  listUsers: 30_000,
+  listVersion: 86_400_000,
+} as const
 
 export type UploadedAvatarFile = {
   originalname?: string
@@ -92,10 +104,100 @@ type UserWithMemberships = Prisma.UserGetPayload<{
 
 @Injectable()
 export class UserService {
+  private readonly logger = new Logger(UserService.name)
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
   ) {}
+
+  private userIdCacheKey(userId: string): string {
+    return `users:id:${userId}`
+  }
+
+  private userEmailCacheKey(email: string): string {
+    return `users:email:${email.trim().toLowerCase()}`
+  }
+
+  private listVersionKey(): string {
+    return 'users:list:version'
+  }
+
+  private listCacheKey(version: number, query: UserQueryDto): string {
+    const normalized = JSON.stringify({
+      v: version,
+      search: query.search?.trim().toLowerCase() ?? null,
+      organizationId: query.organizationId ?? null,
+      role: query.role ?? null,
+      isActive:
+        typeof query.isActive === 'boolean' ? query.isActive : null,
+      page: Math.max(1, query.page ?? 1),
+      limit: Math.min(100, Math.max(1, query.limit ?? 20)),
+    })
+    const digest = createHash('sha256').update(normalized).digest('hex')
+    return `users:list:v${version}:${digest}`
+  }
+
+  private async cacheGet<T>(key: string): Promise<T | undefined> {
+    try {
+      const value = await this.cacheManager.get<T>(key)
+      return value === null ? undefined : value
+    } catch (error) {
+      this.logger.warn(`Cache read failed for key "${key}": ${String(error)}`)
+      return undefined
+    }
+  }
+
+  private async cacheSet<T>(
+    key: string,
+    value: T,
+    ttlMs: number,
+  ): Promise<void> {
+    try {
+      await this.cacheManager.set(key, value, ttlMs)
+    } catch (error) {
+      this.logger.warn(`Cache write failed for key "${key}": ${String(error)}`)
+    }
+  }
+
+  private async cacheDel(key: string): Promise<void> {
+    try {
+      await this.cacheManager.del(key)
+    } catch (error) {
+      this.logger.warn(`Cache delete failed for key "${key}": ${String(error)}`)
+    }
+  }
+
+  private async getListVersion(): Promise<number> {
+    const current = await this.cacheGet<number>(this.listVersionKey())
+    if (typeof current === 'number' && Number.isFinite(current)) {
+      return current
+    }
+    await this.cacheSet(this.listVersionKey(), 1, CACHE_TTL_MS.listVersion)
+    return 1
+  }
+
+  private async invalidateUserCaches(
+    userId: string,
+    emails: Array<string | null | undefined> = [],
+  ): Promise<void> {
+    const keysToDelete = [
+      this.userIdCacheKey(userId),
+      ...emails
+        .filter((e): e is string => Boolean(e && e.trim()))
+        .map((e) => this.userEmailCacheKey(e)),
+    ]
+
+    await Promise.all(keysToDelete.map((key) => this.cacheDel(key)))
+
+    const nextVersion = (await this.getListVersion()) + 1
+    await this.cacheSet(
+      this.listVersionKey(),
+      nextVersion,
+      CACHE_TTL_MS.listVersion,
+    )
+  }
 
   private async hashPassword(plainPassword: string): Promise<string> {
     return argon2.hash(plainPassword)
@@ -183,6 +285,13 @@ export class UserService {
     const limit = Math.min(100, Math.max(1, query.limit ?? 20))
     const skip = (page - 1) * limit
 
+    const version = await this.getListVersion()
+    const cacheKey = this.listCacheKey(version, query)
+    const cached = await this.cacheGet<PaginatedUsersResponse>(cacheKey)
+    if (cached) {
+      return cached
+    }
+
     const where: Prisma.UserWhereInput = {}
 
     if (typeof query.isActive === 'boolean') {
@@ -220,16 +329,25 @@ export class UserService {
       }),
     ])
 
-    return {
+    const response: PaginatedUsersResponse = {
       items: users.map((u: UserWithMemberships) => this.toSafeUser(u)),
       total,
       page,
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
     }
+
+    await this.cacheSet(cacheKey, response, CACHE_TTL_MS.listUsers)
+    return response
   }
 
   async getUserById(userId: string): Promise<SafeUserResponse> {
+    const cacheKey = this.userIdCacheKey(userId)
+    const cached = await this.cacheGet<SafeUserResponse>(cacheKey)
+    if (cached) {
+      return cached
+    }
+
     const user: UserWithMemberships | null = await this.prisma.user.findUnique({
       where: { id: userId },
       include: userWithMembershipsInclude,
@@ -239,11 +357,24 @@ export class UserService {
       throw new NotFoundException('User not found.')
     }
 
-    return this.toSafeUser(user)
+    const safeUser = this.toSafeUser(user)
+    await this.cacheSet(cacheKey, safeUser, CACHE_TTL_MS.userById)
+    await this.cacheSet(
+      this.userEmailCacheKey(safeUser.email),
+      safeUser,
+      CACHE_TTL_MS.userByEmail,
+    )
+    return safeUser
   }
 
   async getUserByEmail(email: string): Promise<SafeUserResponse> {
     const normalizedEmail = email.trim().toLowerCase()
+    const cacheKey = this.userEmailCacheKey(normalizedEmail)
+    const cached = await this.cacheGet<SafeUserResponse>(cacheKey)
+    if (cached) {
+      return cached
+    }
+
     const user: UserWithMemberships | null = await this.prisma.user.findUnique({
       where: { email: normalizedEmail },
       include: userWithMembershipsInclude,
@@ -253,7 +384,14 @@ export class UserService {
       throw new NotFoundException('User not found.')
     }
 
-    return this.toSafeUser(user)
+    const safeUser = this.toSafeUser(user)
+    await this.cacheSet(cacheKey, safeUser, CACHE_TTL_MS.userByEmail)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    return safeUser
   }
 
   async createUser(
@@ -316,7 +454,20 @@ export class UserService {
       role: dto.role ?? null,
     })
 
-    return this.toSafeUser(created)
+    await this.invalidateUserCaches(created.id, [created.email])
+
+    const safeUser = this.toSafeUser(created)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    await this.cacheSet(
+      this.userEmailCacheKey(safeUser.email),
+      safeUser,
+      CACHE_TTL_MS.userByEmail,
+    )
+    return safeUser
   }
 
   async updateUser(
@@ -371,7 +522,20 @@ export class UserService {
       updatedFields: Object.keys(dto),
     })
 
-    return this.toSafeUser(updated)
+    await this.invalidateUserCaches(userId, [existing.email, updated.email])
+
+    const safeUser = this.toSafeUser(updated)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    await this.cacheSet(
+      this.userEmailCacheKey(safeUser.email),
+      safeUser,
+      CACHE_TTL_MS.userByEmail,
+    )
+    return safeUser
   }
 
   async updateAvatarByUrl(
@@ -402,7 +566,15 @@ export class UserService {
       source: normalizedAvatar?.startsWith('data:image/') ? 'data_uri' : 'url',
     })
 
-    return this.toSafeUser(updated)
+    await this.invalidateUserCaches(userId, [updated.email])
+
+    const safeUser = this.toSafeUser(updated)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    return safeUser
   }
 
   async uploadAvatarFile(
@@ -454,7 +626,15 @@ export class UserService {
       originalName: file.originalname ?? null,
     })
 
-    return this.toSafeUser(updated)
+    await this.invalidateUserCaches(userId, [updated.email])
+
+    const safeUser = this.toSafeUser(updated)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    return safeUser
   }
 
   async removeAvatar(
@@ -477,8 +657,15 @@ export class UserService {
     })
 
     await this.logUserAudit(updated, actorId, 'user.avatar_removed')
+    await this.invalidateUserCaches(userId, [updated.email])
 
-    return this.toSafeUser(updated)
+    const safeUser = this.toSafeUser(updated)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    return safeUser
   }
 
   async changePassword(
@@ -513,6 +700,7 @@ export class UserService {
     })
 
     await this.logUserAudit(user, actorId, 'user.password_changed')
+    await this.invalidateUserCaches(userId, [user.email])
 
     return { success: true }
   }
@@ -574,7 +762,15 @@ export class UserService {
       },
     })
 
-    return this.toSafeUser(updated)
+    await this.invalidateUserCaches(userId, [updated.email])
+
+    const safeUser = this.toSafeUser(updated)
+    await this.cacheSet(
+      this.userIdCacheKey(safeUser.id),
+      safeUser,
+      CACHE_TTL_MS.userById,
+    )
+    return safeUser
   }
 
   async removeOrganizationMembership(
@@ -612,6 +808,8 @@ export class UserService {
       entityId: userId,
     })
 
+    const user = await this.getUserById(userId)
+    await this.invalidateUserCaches(userId, [user.email])
     return this.getUserById(userId)
   }
 
@@ -636,6 +834,8 @@ export class UserService {
     await this.prisma.user.delete({
       where: { id: userId },
     })
+
+    await this.invalidateUserCaches(userId, [existing.email])
 
     return { deleted: true, id: userId }
   }
