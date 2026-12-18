@@ -1,3 +1,4 @@
+import { CACHE_MANAGER } from '@nestjs/cache-manager'
 import {
   BadGatewayException,
   BadRequestException,
@@ -7,7 +8,6 @@ import {
   NotFoundException,
 } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
-import { CACHE_MANAGER } from '@nestjs/cache-manager'
 import type { Cache } from 'cache-manager'
 import {
   createCipheriv,
@@ -86,6 +86,9 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
   },
 }
 
+const DEFAULT_AI_CONFIG_CACHE_TTL_MS = 5 * 60 * 1000
+const LOCAL_DEV_ENCRYPTION_SECRET = 'powerbi-llm-local-ai-key-secret'
+
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name)
@@ -98,13 +101,22 @@ export class AiService {
     private readonly config: ConfigService,
     @Inject(CACHE_MANAGER) private readonly cache: Cache,
   ) {
+    const nodeEnv =
+      this.config.get<string>('NODE_ENV')?.trim().toLowerCase() ||
+      'development'
     const secret =
       this.config.get<string>('AI_ENCRYPTION_SECRET')?.trim() ||
       this.config.get<string>('OAUTH_TOKEN_ENCRYPTION_KEY')?.trim() ||
       this.config.get<string>('JWT_SECRET')?.trim() ||
-      'powerbi-llm-local-ai-key-secret'
-    this.encryptionKey = scryptSync(secret, 'powerbi-llm-ai-salt', 32)
+      (nodeEnv === 'production' ? '' : LOCAL_DEV_ENCRYPTION_SECRET)
 
+    if (!secret) {
+      throw new Error(
+        'AI_ENCRYPTION_SECRET (or OAUTH_TOKEN_ENCRYPTION_KEY / JWT_SECRET) must be configured in production.',
+      )
+    }
+
+    this.encryptionKey = scryptSync(secret, 'powerbi-llm-ai-salt', 32)
     this.configCacheTtlMs = this.resolveConfigCacheTtl()
   }
 
@@ -115,25 +127,19 @@ export class AiService {
   private resolveConfigCacheTtl(): number {
     const raw = this.config.get<string>('AI_CONFIG_CACHE_TTL_MS')
     if (!raw) {
-      return 5 * 60 * 1000 // 5 minutes default
+      return DEFAULT_AI_CONFIG_CACHE_TTL_MS
     }
     const parsed = Number(raw)
     if (!Number.isFinite(parsed) || parsed <= 0) {
-      return 5 * 60 * 1000
+      return DEFAULT_AI_CONFIG_CACHE_TTL_MS
     }
-    return parsed
+    return Math.floor(parsed)
   }
 
   private configCacheKey(orgId: string): string {
     return `ai:provider-configs:${orgId}`
   }
 
-  /**
-   * Cache-aside read of all AiProviderConfig rows for an organization.
-   * Falls back to the database on cache miss or cache backend failure.
-   * The raw `encryptedKey` column is what gets cached — decryption still
-   * happens per-request inside resolveExecutionContext.
-   */
   private async getCachedProviderConfigs(
     orgId: string,
   ): Promise<AiProviderConfig[]> {
@@ -141,7 +147,7 @@ export class AiService {
 
     try {
       const cached = await this.cache.get<AiProviderConfig[]>(key)
-      if (cached) {
+      if (Array.isArray(cached)) {
         this.logger.debug(
           `Cache HIT ${key} (${cached.length} row${cached.length === 1 ? '' : 's'})`,
         )
@@ -168,11 +174,6 @@ export class AiService {
     return rows
   }
 
-  /**
-   * Drops the per-organization config cache. Called after every mutation
-   * (upsert / delete) once the DB transaction has committed. Errors are
-   * swallowed — the TTL provides eventual consistency as a safety net.
-   */
   private async invalidateProviderConfigsCache(orgId: string): Promise<void> {
     const key = this.configCacheKey(orgId)
     try {
@@ -186,7 +187,7 @@ export class AiService {
   }
 
   /* ------------------------------------------------------------------------ */
-  /* Provider catalog                                                         */
+  /* Provider catalog & URL helpers                                           */
   /* ------------------------------------------------------------------------ */
 
   private toDtoProvider(value: PrismaAiProvider | AiProvider): AiProvider {
@@ -218,6 +219,31 @@ export class AiService {
 
   private getEnvApiKey(catalog: AiProviderCatalogItem): string {
     return this.config.get<string>(catalog.envKeyName)?.trim() || ''
+  }
+
+  private normalizeBaseUrl(
+    rawBaseUrl: string | null | undefined,
+    fallbackUrl: string,
+  ): string {
+    const candidate = rawBaseUrl?.trim()
+    if (!candidate) {
+      return fallbackUrl
+    }
+
+    let parsed: URL
+    try {
+      parsed = new URL(candidate)
+    } catch {
+      throw new BadRequestException('Invalid AI provider base URL.')
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new BadRequestException(
+        'AI provider base URL must use HTTP or HTTPS.',
+      )
+    }
+
+    return parsed.toString().replace(/\/+$/, '')
   }
 
   /* ------------------------------------------------------------------------ */
@@ -300,6 +326,7 @@ export class AiService {
       hasSavedApiKey: Boolean(record.encryptedKey),
       maskedApiKey: record.keyHint,
       usingEnvFallback: !record.encryptedKey && envFallbackAvailable,
+      baseUrl: null,
       systemPrompt: record.systemPrompt,
       temperature: record.temperature,
       maxTokens: record.maxTokens,
@@ -342,6 +369,7 @@ export class AiService {
         hasSavedApiKey: false,
         maskedApiKey: null,
         usingEnvFallback: envFallbackAvailable,
+        baseUrl: null,
         systemPrompt: null,
         temperature: 0.2,
         maxTokens: 2048,
@@ -361,6 +389,7 @@ export class AiService {
       throw new BadRequestException('Model name is required.')
     }
 
+    const baseUrl = this.normalizeBaseUrl(dto.baseUrl, catalog.defaultBaseUrl)
     const prismaProvider = this.toPrismaProvider(dto.provider)
 
     const existing: AiProviderConfig | null =
@@ -439,8 +468,6 @@ export class AiService {
       })
     })) as AiProviderConfig
 
-    // Invalidate AFTER the transaction commits so a failed write
-    // doesn't leave the cache in an inconsistent state.
     await this.invalidateProviderConfigsCache(orgId)
 
     await this.audit.record({
@@ -453,12 +480,16 @@ export class AiService {
         provider: saved.provider,
         providerName: catalog.name,
         model: saved.model,
+        baseUrl,
         hasSavedApiKey: Boolean(saved.encryptedKey),
         isActive: saved.isActive,
       },
     })
 
-    return this.serializeConfig(saved)
+    return {
+      ...this.serializeConfig(saved),
+      baseUrl: dto.baseUrl?.trim() ? baseUrl : null,
+    }
   }
 
   async deleteConfig(orgId: string, actorId: string, provider: AiProvider) {
@@ -507,7 +538,6 @@ export class AiService {
   private async resolveExecutionContext(orgId: string, dto: GenerateAiDto) {
     await this.ensureOrganization(orgId)
 
-    // Cached — the config list rarely changes and is read on every generate.
     const allConfigs = await this.getCachedProviderConfigs(orgId)
 
     const activeConfig = allConfigs.find((c) => c.isActive) ?? allConfigs[0]
@@ -541,6 +571,11 @@ export class AiService {
       )
     }
 
+    const endpoint = this.normalizeBaseUrl(
+      (dto as GenerateAiDto & { baseUrl?: string | null }).baseUrl,
+      catalog.defaultBaseUrl,
+    )
+
     const systemPrompt =
       dto.systemPrompt?.trim() || providerConfig?.systemPrompt || undefined
     const temperature = dto.temperature ?? providerConfig?.temperature ?? 0.2
@@ -550,6 +585,7 @@ export class AiService {
       provider,
       catalog,
       model,
+      endpoint,
       apiKey,
       prompt: dto.prompt,
       systemPrompt,
@@ -563,6 +599,7 @@ export class AiService {
   /* ------------------------------------------------------------------------ */
 
   private async callClaude(params: {
+    endpoint: string
     apiKey: string
     model: string
     prompt: string
@@ -570,7 +607,7 @@ export class AiService {
     temperature: number
     maxTokens: number
   }): Promise<string> {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
+    const response = await fetch(params.endpoint, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -610,6 +647,7 @@ export class AiService {
   }
 
   private async callGemini(params: {
+    endpoint: string
     apiKey: string
     model: string
     prompt: string
@@ -617,7 +655,10 @@ export class AiService {
     temperature: number
     maxTokens: number
   }): Promise<string> {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`
+    const base = params.endpoint.replace(/\/+$/, '')
+    const url = base.includes(':generateContent')
+      ? `${base}${base.includes('?') ? '&' : '?'}key=${encodeURIComponent(params.apiKey)}`
+      : `${base}/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`
 
     const response = await fetch(url, {
       method: 'POST',
@@ -731,14 +772,12 @@ export class AiService {
       case AiProvider.OPENAI:
         output = await this.callOpenAiCompatible({
           ...ctx,
-          endpoint: 'https://api.openai.com/v1/chat/completions',
           providerLabel: 'OpenAI',
         })
         break
       case AiProvider.DEEPSEEK:
         output = await this.callOpenAiCompatible({
           ...ctx,
-          endpoint: 'https://api.deepseek.com/chat/completions',
           providerLabel: 'DeepSeek',
         })
         break
@@ -752,6 +791,7 @@ export class AiService {
       metadata: {
         provider: ctx.provider,
         model: ctx.model,
+        endpoint: ctx.endpoint,
         promptLength: dto.prompt.length,
         outputLength: output.length,
       },
