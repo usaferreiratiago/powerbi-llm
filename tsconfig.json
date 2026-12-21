@@ -5,15 +5,17 @@
     "moduleResolution": "nodenext",
     "rootDir": "./src",
     "outDir": "./dist",
+
     "declaration": false,
     "removeComments": true,
+
     "emitDecoratorMetadata": true,
     "experimentalDecorators": true,
-    "allowSyntheticDefaultImports": true,
-    "esModuleInterop": true,
+
     "sourceMap": true,
     "incremental": true,
     "skipLibCheck": true,
+
     "strict": true,
     "strictPropertyInitialization": false,
     "forceConsistentCasingInFileNames": true
