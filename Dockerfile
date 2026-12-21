@@ -24,7 +24,7 @@ COPY prisma ./prisma
 
 # Install dependencies and generate Prisma Client
 RUN DATABASE_URL="file:./dev.db" npm ci \
-    && DATABASE_URL="file:./dev.db" npx prisma generate
+    && DATABASE_URL="file:./dev.db" npx prisma7 generate
 
 # Copy application source and build configuration
 COPY tsconfig*.json nest-cli.json ./
