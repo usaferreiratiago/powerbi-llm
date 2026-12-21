@@ -1,3 +1,4 @@
+
 {
   "compilerOptions": {
     "module": "nodenext",
@@ -15,6 +16,7 @@
     "sourceMap": true,
     "incremental": true,
     "skipLibCheck": true,
+    "ignoreDeprecations": "6.0",
 
     "strict": true,
     "strictPropertyInitialization": false,

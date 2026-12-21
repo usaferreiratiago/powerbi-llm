@@ -65,7 +65,17 @@ import { MeasuresImprovedAiModule } from './measuresimprovedai/measuresimproveda
           }
           return randomUUID()
         },
-        redact: ['req.headers.authorization', 'req.headers.cookie'],
+        redact: {
+          paths: [
+            'req.headers.authorization',
+            'req.headers.cookie',
+            'req.headers.x-vercel-oidc-token',
+            'req.headers.x-vercel-protection-bypass',
+            'req.headers.x-vercel-proxy-signature',
+            'req.headers.x-vercel-proxy-signature-ts',
+          ],
+          censor: '[REDACTED]',
+        },
         autoLogging: {
           ignore: (req) => (req.url ?? '').startsWith('/health'),
         },
