@@ -1,5 +1,5 @@
 {
-  "name": "ai-governance-platform-api",
+  "name": "powerbi-llm-api",
   "version": "0.1.0",
   "private": true,
   "description": "Multi-tenant AI governance & LLM-ready semantic analytics platform — API",
