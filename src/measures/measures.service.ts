@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
@@ -27,6 +28,19 @@ type MeasureDelegate = PrismaService['measure'];
 interface ExistingMeasureRecord {
   id: string;
   name: string;
+}
+
+const DEFAULT_BATCH_SIZE = 25;
+const DEFAULT_TX_MAX_WAIT_MS = 10_000;
+const DEFAULT_TX_TIMEOUT_MS = 30_000;
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const safeSize = Math.max(1, size);
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
 }
 
 function buildDescriptionWithTmdlMeta(parsed: ParsedTmdlMeasure): string | null {
@@ -86,6 +100,7 @@ function buildMeasureUpdateData(
 export class MeasuresService {
   private readonly logger = new Logger(MeasuresService.name);
   private readonly listCacheTtlMs: number;
+  private readonly importBatchSize: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -95,10 +110,12 @@ export class MeasuresService {
   ) {
     // Env: MEASURES_LIST_CACHE_TTL_MS (default 300000 = 5 min). 0 disables caching.
     this.listCacheTtlMs = this.resolveListCacheTtl();
+    // Env: TMDL_IMPORT_BATCH_SIZE (default 25).
+    this.importBatchSize = this.resolveImportBatchSize();
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Cache helpers                                                          */
+  /* Cache & batch config helpers                                           */
   /* ---------------------------------------------------------------------- */
 
   private resolveListCacheTtl(): number {
@@ -107,6 +124,14 @@ export class MeasuresService {
     const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed < 0) return 5 * 60 * 1000;
     return parsed;
+  }
+
+  private resolveImportBatchSize(): number {
+    const raw = this.config.get<string>('TMDL_IMPORT_BATCH_SIZE');
+    if (!raw) return DEFAULT_BATCH_SIZE;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_BATCH_SIZE;
+    return Math.min(Math.floor(parsed), 200);
   }
 
   private listCacheKey(orgId: string, modelId: string): string {
@@ -250,6 +275,24 @@ export class MeasuresService {
     const overwriteExisting = dto.overwriteExisting ?? true;
     const parsedTable = parseMeasureTmdl(rawContent, expectedTable);
 
+    // Deduplicate measures within the same TMDL payload (case-insensitive).
+    const dedupedParsed: ParsedTmdlMeasure[] = [];
+    const seenKeys = new Set<string>();
+    for (const parsed of parsedTable.measures) {
+      const key = parsed.name.trim().toLowerCase();
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        dedupedParsed.push(parsed);
+      } else if (overwriteExisting) {
+        const idx = dedupedParsed.findIndex(
+          (item) => item.name.trim().toLowerCase() === key,
+        );
+        if (idx >= 0) {
+          dedupedParsed[idx] = parsed;
+        }
+      }
+    }
+
     const existingMeasures: ExistingMeasureRecord[] =
       await this.prisma.measure.findMany({
         where: { semanticModelId: modelId, organizationId: orgId },
@@ -260,45 +303,121 @@ export class MeasuresService {
       existingMeasures.map((item) => [item.name.toLowerCase(), item]),
     );
 
+    const toCreate: ParsedTmdlMeasure[] = [];
+    const toUpdate: { id: string; parsed: ParsedTmdlMeasure }[] = [];
+    const skipped: ExistingMeasureRecord[] = [];
+
+    for (const parsed of dedupedParsed) {
+      const matched = byName.get(parsed.name.toLowerCase());
+      if (!matched) {
+        toCreate.push(parsed);
+        continue;
+      }
+      if (!overwriteExisting) {
+        skipped.push(matched);
+        continue;
+      }
+      toUpdate.push({ id: matched.id, parsed });
+    }
+
     const items: ImportedMeasureSummary[] = [];
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
 
-    await this.prisma.$transaction(async (tx: PrismaTx) => {
-      const measureDelegate = (tx as unknown as { measure: MeasureDelegate })
-        .measure;
+    for (const item of skipped) {
+      skippedCount += 1;
+      items.push({ id: item.id, name: item.name, action: 'skipped' });
+    }
 
-      for (const parsed of parsedTable.measures) {
-        const matched = byName.get(parsed.name.toLowerCase());
+    const createChunks = chunkArray(toCreate, this.importBatchSize);
+    const updateChunks = chunkArray(toUpdate, this.importBatchSize);
 
-        if (!matched) {
-          const created = await measureDelegate.create({
-            data: buildMeasureCreateData(orgId, modelId, parsed),
-          });
+    try {
+      // Batch inserts in bounded transactions to prevent serverless & Neon timeouts.
+      for (const chunk of createChunks) {
+        const createdRows = await this.prisma.$transaction(
+          async (tx: PrismaTx) => {
+            const measureDelegate = (
+              tx as unknown as { measure: MeasureDelegate }
+            ).measure;
+
+            const createData = chunk.map((parsed) =>
+              buildMeasureCreateData(orgId, modelId, parsed),
+            );
+
+            await measureDelegate.createMany({
+              data: createData,
+              skipDuplicates: true,
+            });
+
+            const names = chunk.map((p) => p.name);
+            return measureDelegate.findMany({
+              where: {
+                organizationId: orgId,
+                semanticModelId: modelId,
+                name: { in: names },
+              },
+              select: { id: true, name: true },
+            });
+          },
+          {
+            maxWait: DEFAULT_TX_MAX_WAIT_MS,
+            timeout: DEFAULT_TX_TIMEOUT_MS,
+          },
+        );
+
+        const createdByLower = new Map(
+          createdRows.map((row) => [row.name.toLowerCase(), row.id]),
+        );
+
+        for (const parsed of chunk) {
+          const id = createdByLower.get(parsed.name.toLowerCase()) ?? '';
           createdCount += 1;
-          items.push({ id: created.id, name: created.name, action: 'created' });
-          continue;
+          items.push({ id, name: parsed.name, action: 'created' });
         }
-
-        if (!overwriteExisting) {
-          skippedCount += 1;
-          items.push({ id: matched.id, name: matched.name, action: 'skipped' });
-          continue;
-        }
-
-        const updated = await measureDelegate.update({
-          where: { id: matched.id },
-          data: buildMeasureUpdateData(parsed),
-        });
-        updatedCount += 1;
-        items.push({ id: updated.id, name: updated.name, action: 'updated' });
       }
-    });
 
-    // Invalidate AFTER the transaction commits — a rolled-back transaction
-    // leaves the DB unchanged, so cache is still valid; invalidation happens
-    // only after a successful commit.
+      // Batch updates in bounded transactions with controlled concurrency.
+      for (const chunk of updateChunks) {
+        await this.prisma.$transaction(
+          async (tx: PrismaTx) => {
+            const measureDelegate = (
+              tx as unknown as { measure: MeasureDelegate }
+            ).measure;
+
+            await Promise.all(
+              chunk.map(({ id, parsed }) =>
+                measureDelegate.update({
+                  where: { id },
+                  data: buildMeasureUpdateData(parsed),
+                }),
+              ),
+            );
+          },
+          {
+            maxWait: DEFAULT_TX_MAX_WAIT_MS,
+            timeout: DEFAULT_TX_TIMEOUT_MS,
+          },
+        );
+
+        for (const { id, parsed } of chunk) {
+          updatedCount += 1;
+          items.push({ id, name: parsed.name, action: 'updated' });
+        }
+      }
+    } catch (err) {
+      const prismaErr = err as { code?: string; meta?: unknown; message?: string };
+      this.logger.error(
+        `TMDL import failed for org=${orgId} model=${modelId} batchSize=${this.importBatchSize} code=${prismaErr?.code ?? 'UNKNOWN'}: ${prismaErr?.message ?? String(err)}`,
+        err instanceof Error ? err.stack : undefined,
+      );
+      throw new InternalServerErrorException(
+        `Failed to import TMDL measures (${prismaErr?.code ?? 'DB_ERROR'})`,
+      );
+    }
+
+    // Invalidate AFTER all batches commit.
     await this.invalidateListCache(orgId, modelId);
 
     await this.audit.record({
