@@ -310,7 +310,6 @@ export class AuthService {
   }
 
   private buildPasswordResetHtml(safeUrl: string): string {
-    const currentYear = new Date().getFullYear();
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -392,7 +391,7 @@ export class AuthService {
             <tr>
               <td style="padding:18px 32px;background-color:#f8fafc;border-top:1px solid #e2e8f0;">
                 <p style="margin:0;font-size:12px;line-height:1.5;color:#94a3b8;">
-                  &copy; ${currentYear} Ledger. This is an automated message, please do not reply.
+                  Ledger. This is an automated message, please do not reply.
                 </p>
               </td>
             </tr>
