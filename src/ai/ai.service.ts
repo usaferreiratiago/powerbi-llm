@@ -36,6 +36,9 @@ export interface AiProviderCatalogItem {
   models: AiModelOption[]
 }
 
+const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite'
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+
 const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
   [AiProvider.CLAUDE]: {
     provider: AiProvider.CLAUDE,
@@ -52,13 +55,17 @@ const AI_PROVIDER_CATALOG: Record<AiProvider, AiProviderCatalogItem> = {
   [AiProvider.GEMINI]: {
     provider: AiProvider.GEMINI,
     name: 'Gemini (Google)',
-    defaultModel: 'gemini-2.5-flash',
-    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: GEMINI_DEFAULT_MODEL,
+    defaultBaseUrl: GEMINI_BASE_URL,
     envKeyName: 'GEMINI_API_KEY',
     models: [
-      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', recommended: true },
-      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+      {
+        id: GEMINI_DEFAULT_MODEL,
+        label: 'Gemini 3.5 Flash-Lite',
+        recommended: true,
+      },
+      { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
+      { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro' },
     ],
   },
   [AiProvider.OPENAI]: {
@@ -203,6 +210,14 @@ export class AiService {
     return value as unknown as PrismaAiProvider
   }
 
+  private normalizeGeminiModel(rawModel: string): string {
+    const trimmed = rawModel.trim().replace(/^models\//i, '')
+    if (!trimmed || trimmed.toLowerCase() === 'gemini-2.5-flash') {
+      return GEMINI_DEFAULT_MODEL
+    }
+    return trimmed
+  }
+
   getCatalog(): AiProviderCatalogItem[] {
     return Object.values(AI_PROVIDER_CATALOG)
   }
@@ -326,13 +341,17 @@ export class AiService {
     const provider = this.toDtoProvider(record.provider)
     const catalog = this.getProviderCatalog(provider)
     const envFallbackAvailable = Boolean(this.getEnvApiKey(catalog))
+    const model =
+      provider === AiProvider.GEMINI
+        ? this.normalizeGeminiModel(record.model)
+        : record.model
 
     return {
       id: record.id,
       organizationId: record.organizationId,
       provider,
       providerName: catalog.name,
-      model: record.model,
+      model,
       availableModels: catalog.models,
       hasApiKey: Boolean(record.encryptedKey) || envFallbackAvailable,
       hasSavedApiKey: Boolean(record.encryptedKey),
@@ -396,10 +415,14 @@ export class AiService {
     await this.ensureOrganization(orgId)
 
     const catalog = this.getProviderCatalog(dto.provider)
-    const model = dto.model.trim()
-    if (!model) {
+    const rawModel = dto.model.trim()
+    if (!rawModel) {
       throw new BadRequestException('Model name is required.')
     }
+    const model =
+      dto.provider === AiProvider.GEMINI
+        ? this.normalizeGeminiModel(rawModel)
+        : rawModel
 
     const prismaProvider = this.toPrismaProvider(dto.provider)
 
@@ -571,8 +594,12 @@ export class AiService {
       )
     }
 
-    const model =
+    const rawModel =
       dto.model?.trim() || providerConfig?.model || catalog.defaultModel
+    const model =
+      provider === AiProvider.GEMINI
+        ? this.normalizeGeminiModel(rawModel)
+        : rawModel
 
     const apiKey = providerConfig?.encryptedKey
       ? this.decryptSecret(providerConfig.encryptedKey)
@@ -661,7 +688,78 @@ export class AiService {
     return text || ''
   }
 
-  private async callGemini(params: {
+  private extractInteractionOutput(data: {
+    outputs?: Array<{ type?: string; text?: string }>
+    output?: Array<{ type?: string; text?: string }>
+    response?: { text?: string }
+  } | null): string {
+    const items = data?.outputs ?? data?.output ?? []
+    const text = items
+      .filter(
+        (item) =>
+          typeof item.text === 'string' &&
+          (!item.type || item.type === 'text' || item.type === 'output_text'),
+      )
+      .map((item) => item.text)
+      .join('')
+      .trim()
+
+    return text || data?.response?.text?.trim() || ''
+  }
+
+  private async callGeminiInteractions(params: {
+    endpoint: string
+    apiKey: string
+    model: string
+    prompt: string
+    systemPrompt?: string
+    temperature: number
+    maxTokens: number
+  }): Promise<string> {
+    const normalizedBase = params.endpoint
+      .replace(/\/+$/, '')
+      .replace(/\/v1beta$/i, '')
+    const interactionsUrl = normalizedBase.endsWith('/v1alpha')
+      ? `${normalizedBase}/interactions`
+      : `${normalizedBase}/v1alpha/interactions`
+
+    const response = await fetch(interactionsUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': params.apiKey,
+      },
+      body: JSON.stringify({
+        model: `models/${params.model}`,
+        input: params.prompt,
+        ...(params.systemPrompt
+          ? { system_instruction: params.systemPrompt }
+          : {}),
+        generation_config: {
+          temperature: params.temperature,
+          max_output_tokens: params.maxTokens,
+        },
+      }),
+    })
+
+    const data = (await response.json().catch(() => null)) as {
+      outputs?: Array<{ type?: string; text?: string }>
+      output?: Array<{ type?: string; text?: string }>
+      response?: { text?: string }
+      error?: { message?: string }
+    } | null
+
+    if (!response.ok) {
+      throw new BadGatewayException(
+        data?.error?.message ||
+          `Gemini Interactions API request failed with status ${response.status}.`,
+      )
+    }
+
+    return this.extractInteractionOutput(data)
+  }
+
+  private async callGeminiGenerateContent(params: {
     endpoint: string
     apiKey: string
     model: string
@@ -720,6 +818,30 @@ export class AiService {
       .map((part) => part.text ?? '')
       .join('')
       .trim()
+  }
+
+  private async callGemini(params: {
+    endpoint: string
+    apiKey: string
+    model: string
+    prompt: string
+    systemPrompt?: string
+    temperature: number
+    maxTokens: number
+  }): Promise<string> {
+    const base = params.endpoint.replace(/\/+$/, '')
+    if (base.includes(':generateContent')) {
+      return this.callGeminiGenerateContent(params)
+    }
+
+    try {
+      return await this.callGeminiInteractions(params)
+    } catch (error) {
+      this.logger.warn(
+        `Gemini Interactions API failed; falling back to generateContent: ${String(error)}`,
+      )
+      return this.callGeminiGenerateContent(params)
+    }
   }
 
   private async callOpenAiCompatible(params: {

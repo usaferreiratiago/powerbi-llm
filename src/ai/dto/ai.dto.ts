@@ -119,7 +119,7 @@ export class GenerateAiDto {
   @ApiPropertyOptional({
     description:
       'Model override for this request. Defaults to the configured model for the provider.',
-    example: 'gemini-2.5-flash',
+    example: 'gemini-3.5-flash-lite',
   })
   @IsOptional()
   @IsString()
