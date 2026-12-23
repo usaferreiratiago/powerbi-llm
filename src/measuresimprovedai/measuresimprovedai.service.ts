@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -96,9 +97,6 @@ export class MeasuresImprovedAiService {
     try {
       const key = this.versionKey(orgId);
       const current = (await this.cache.get<number>(key)) ?? 1;
-      // 24-hours TTL so the counter outlives any list/tmdl entries referencing
-      // older versions. If it expires, next read resets to 1 and old entries
-      // expire via their own TTL.
       await this.cache.set(key, current + 1, 24 * 60 * 60 * 1000);
       this.logger.debug(
         `Bumped measures-improved-ai version for ${orgId} to ${current + 1}`,
@@ -431,7 +429,7 @@ export class MeasuresImprovedAiService {
       ].join('\n');
     }
 
-    // 5. Ensure baseline improvement if expression had no structural anti-patterns
+    // 5. Ensure baseline improvement without double-wrapping existing VAR/RETURN blocks
     if (findings.length === 0) {
       findings.push({
         ruleId: 'DAX-FORMATTING-STANDARD',
@@ -441,7 +439,9 @@ export class MeasuresImprovedAiService {
         detail:
           'Formatted DAX expression following Microsoft & SQLBI readability standards and verified filter-context clarity.',
       });
-      candidate = `VAR _Result =\n    ${originalExpression || 'BLANK()'}\nRETURN\n    _Result`;
+      candidate = hasVarReturn
+        ? originalExpression
+        : `VAR _Result =\n    ${originalExpression || 'BLANK()'}\nRETURN\n    _Result`;
     }
 
     const rawScore = findings.reduce(
@@ -478,12 +478,6 @@ export class MeasuresImprovedAiService {
     };
   }
 
-  /**
-   * Iterates sequentially through every Measure record in `prisma.measure`
-   * (reading each `measure.expression` one by one), applies AI/DAX best-practice
-   * improvements, and automatically writes the improved DAX expression into
-   * `prisma.measuresImprovedAi.expression`.
-   */
   async improveMeasuresFromModel(dto: OptimizeMeasuresWithMcpDto): Promise<{
     organizationId: string;
     semanticModelId?: string;
@@ -611,10 +605,6 @@ export class MeasuresImprovedAiService {
         });
       }
     } finally {
-      // Bump version regardless of success/failure: on partial failure some
-      // records were already written to the DB, so the cache is stale. The
-      // bump forces the next find/export to hit the DB and see the actual
-      // (possibly partial) state.
       await this.bumpVersion(dto.organizationId);
     }
 
@@ -810,8 +800,6 @@ export class MeasuresImprovedAiService {
     const orgId = filters?.organizationId?.trim();
     const modelId = filters?.semanticModelId?.trim();
 
-    // Cache only when organizationId is provided — without it, we can't
-    // isolate per-tenant or invalidate via version. Direct DB read.
     if (!orgId || this.listCacheTtlMs === 0) {
       return this.prisma.measuresImprovedAi.findMany({
         where: {
@@ -868,27 +856,114 @@ export class MeasuresImprovedAiService {
   }
 
   async create(dto: CreateMeasuresImprovedAiDto) {
-    const created = await this.prisma.measuresImprovedAi.create({
-      data: {
-        organizationId: dto.organizationId,
-        semanticModelId: dto.semanticModelId,
-        sourceMeasureId: dto.sourceMeasureId ?? null,
-        name: dto.name,
-        expression: dto.expression,
-        description: dto.description ?? null,
-        businessDefinition: dto.businessDefinition ?? null,
-        synonyms: this.normalizeSynonymsArray(
-          dto.synonyms,
-        ) as Prisma.InputJsonValue,
-        approved: dto.approved ?? false,
-        improvementComparison: dto.improvementComparison ?? null,
-        improvementPercentage: dto.improvementPercentage ?? 0,
+    const organizationId = dto.organizationId.trim();
+    const semanticModelId = dto.semanticModelId.trim();
+    const name = dto.name.trim();
+    const overwriteExisting = dto.overwriteExisting ?? true;
+
+    const existing = await this.prisma.measuresImprovedAi.findUnique({
+      where: {
+        semanticModelId_name: {
+          semanticModelId,
+          name,
+        },
       },
     });
 
-    await this.bumpVersion(dto.organizationId);
+    if (existing && !overwriteExisting) {
+      throw new ConflictException(
+        `An improved measure named "${name}" already exists in semantic model "${semanticModelId}".`,
+      );
+    }
 
-    return created;
+    const synonymsValue = this.normalizeSynonymsArray(
+      dto.synonyms,
+    ) as Prisma.InputJsonValue;
+
+    let saved: MeasuresImprovedAi;
+
+    try {
+      if (existing) {
+        saved = await this.prisma.measuresImprovedAi.update({
+          where: { id: existing.id },
+          data: {
+            organizationId,
+            sourceMeasureId:
+              dto.sourceMeasureId !== undefined
+                ? dto.sourceMeasureId
+                : existing.sourceMeasureId,
+            name,
+            expression: dto.expression,
+            description: dto.description ?? null,
+            businessDefinition: dto.businessDefinition ?? null,
+            synonyms: synonymsValue,
+            approved: dto.approved ?? existing.approved,
+            improvementComparison: dto.improvementComparison ?? null,
+            improvementPercentage: dto.improvementPercentage ?? 0,
+          },
+        });
+      } else {
+        saved = await this.prisma.measuresImprovedAi.create({
+          data: {
+            organizationId,
+            semanticModelId,
+            sourceMeasureId: dto.sourceMeasureId ?? null,
+            name,
+            expression: dto.expression,
+            description: dto.description ?? null,
+            businessDefinition: dto.businessDefinition ?? null,
+            synonyms: synonymsValue,
+            approved: dto.approved ?? false,
+            improvementComparison: dto.improvementComparison ?? null,
+            improvementPercentage: dto.improvementPercentage ?? 0,
+          },
+        });
+      }
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const raced = await this.prisma.measuresImprovedAi.findUnique({
+          where: {
+            semanticModelId_name: {
+              semanticModelId,
+              name,
+            },
+          },
+        });
+        if (raced) {
+          saved = await this.prisma.measuresImprovedAi.update({
+            where: { id: raced.id },
+            data: {
+              organizationId,
+              sourceMeasureId:
+                dto.sourceMeasureId !== undefined
+                  ? dto.sourceMeasureId
+                  : raced.sourceMeasureId,
+              name,
+              expression: dto.expression,
+              description: dto.description ?? null,
+              businessDefinition: dto.businessDefinition ?? null,
+              synonyms: synonymsValue,
+              approved: dto.approved ?? raced.approved,
+              improvementComparison: dto.improvementComparison ?? null,
+              improvementPercentage: dto.improvementPercentage ?? 0,
+            },
+          });
+        } else {
+          throw new ConflictException(
+            `An improved measure named "${name}" already exists in semantic model "${semanticModelId}".`,
+          );
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    await this.bumpVersion(organizationId);
+
+    return saved;
   }
 
   async update(id: string, dto: UpdateMeasuresImprovedAiDto) {
@@ -897,7 +972,7 @@ export class MeasuresImprovedAiService {
     const updated = await this.prisma.measuresImprovedAi.update({
       where: { id },
       data: {
-        ...(dto.name !== undefined ? { name: dto.name } : {}),
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
         ...(dto.expression !== undefined ? { expression: dto.expression } : {}),
         ...(dto.description !== undefined
           ? { description: dto.description }

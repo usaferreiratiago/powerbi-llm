@@ -55,6 +55,10 @@ export class CreateMeasuresImprovedAiDto {
   @Min(0)
   @Max(100)
   improvementPercentage?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  overwriteExisting?: boolean;
 }
 
 export class UpdateMeasuresImprovedAiDto {
